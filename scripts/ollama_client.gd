@@ -87,6 +87,9 @@ func _on_request_completed(result: int, code: int, _headers: PackedStringArray, 
 		var msg := "http_%d" % code
 		if data.has("error"):
 			msg = str(data["error"])
+			# A not-pulled model is the most common first-run error — make it actionable.
+			if msg.to_lower().contains("not found"):
+				msg = "model '%s' not pulled — run: ollama pull %s" % [model, model]
 		completed.emit({"ok": false, "actions": [], "error": msg})
 		return
 
