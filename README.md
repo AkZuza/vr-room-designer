@@ -7,8 +7,9 @@ virtual square room laid over the camera feed.
 Built with **Blender** (furniture assets) + **Godot 4.7** (engine) + the
 **Claude API** (turns your sentence into furniture placements).
 
-> For a spoken demo script and a full "how it works" walkthrough, see
-> [`docs/walkthrough.md`](docs/walkthrough.md).
+> For a spoken demo script and a "how it works" tour, see
+> [`docs/walkthrough.md`](docs/walkthrough.md); for a function-level, in-depth
+> explanation of the code, see [`docs/code-internals.md`](docs/code-internals.md).
 
 ## Status
 
