@@ -1,0 +1,12 @@
+# Godot 4 generated folders
+.godot/
+.import/
+export.cfg
+export_presets.cfg
+
+# Secrets — never commit the real API key
+config/secrets.cfg
+
+# OS / editor noise
+.DS_Store
+*~

@@ -1,0 +1,23 @@
+; Engine configuration file.
+; Generated / maintained by hand for the VR Room Designer project.
+; Docs: https://docs.godotengine.org/en/stable/tutorials/editor/project_settings.html
+
+config_version=5
+
+[application]
+
+config/name="VR Room Designer"
+config/description="Webcam-backed room designer. Step 2: virtual square room + sofa over the feed."
+run/main_scene="res://scenes/Room.tscn"
+config/features=PackedStringArray("4.7")
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
+window/stretch/mode="canvas_items"
+window/stretch/aspect="keep"
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
