@@ -40,6 +40,22 @@ const PHOTO_MAX := 1.4           # longest edge of an uploaded photo, in metres
 const PHOTO_Y := 1.3             # height of the photo's centre
 const PHOTO_GAP := 0.03          # clearance from the wall surface
 
+# UI palette — a dark glass look with one sky-blue accent, tuned to read over the
+# live camera feed and to match the cyan room.
+const UI_CARD := Color(0.070, 0.082, 0.118, 0.90)
+const UI_ACCENT := Color(0.26, 0.74, 0.98)
+const UI_ACCENT_HOVER := Color(0.40, 0.81, 1.0)
+const UI_ACCENT_PRESS := Color(0.18, 0.62, 0.90)
+const UI_INK := Color(0.04, 0.07, 0.11)          # dark text on the accent
+const UI_BTN := Color(0.165, 0.185, 0.245, 0.95)
+const UI_BTN_HOVER := Color(0.23, 0.26, 0.34, 0.98)
+const UI_FIELD := Color(0.10, 0.115, 0.16, 0.98)
+const UI_TEXT := Color(0.92, 0.94, 0.97)
+const UI_TEXT_MUTED := Color(0.60, 0.66, 0.76)
+const UI_BORDER := Color(1, 1, 1, 0.10)
+const UI_OK := Color(0.52, 0.93, 0.62)
+const UI_WARN := Color(1.0, 0.76, 0.38)
+
 var _feed: CameraFeed
 var _cam_tex: CameraTexture
 var _camera: Camera3D
@@ -534,113 +550,127 @@ func _remove_at(idx: int) -> void:
 func _build_ui() -> void:
 	var layer := CanvasLayer.new()
 	add_child(layer)
+	var theme := _build_theme()   # applied to the top-level Controls; children inherit
 
-	# Top-left status readout on a dark translucent card so it stays readable over
-	# any webcam feed.
+	# Top-left header card: title + live status, on dark glass so it reads over any
+	# camera image.
 	var tpanel := PanelContainer.new()
+	tpanel.theme = theme
 	tpanel.set_anchors_preset(Control.PRESET_TOP_LEFT)
 	tpanel.position = Vector2(16, 16)
-	tpanel.add_theme_stylebox_override("panel", _card_style())
 	layer.add_child(tpanel)
-	var tmargin := _padded(10, 8)
-	tpanel.add_child(tmargin)
+	var tbox := VBoxContainer.new()
+	tbox.add_theme_constant_override("separation", 3)
+	var tm := _padded(14, 11)
+	tm.add_child(tbox)
+	tpanel.add_child(tm)
+	var title := Label.new()
+	title.text = "✦  VR Room Designer"
+	title.add_theme_color_override("font_color", UI_ACCENT)
+	title.add_theme_font_size_override("font_size", 17)
+	tbox.add_child(title)
 	_status = Label.new()
-	_status.text = "Starting camera..."
-	_style_label(_status)
-	tmargin.add_child(_status)
+	_status.text = "Starting camera…"
+	_status.add_theme_color_override("font_color", UI_TEXT_MUTED)
+	_status.add_theme_font_size_override("font_size", 12)
+	tbox.add_child(_status)
 
 	# Bottom bar: explicitly sized and anchored to the bottom edge. (A container
 	# anchored BOTTOM_WIDE has zero height, which collapses its children.)
 	var bar := PanelContainer.new()
+	bar.theme = theme
 	bar.anchor_left = 0.0
 	bar.anchor_right = 1.0
 	bar.anchor_top = 1.0
 	bar.anchor_bottom = 1.0
 	bar.offset_left = 16
 	bar.offset_right = -16
-	bar.offset_top = -176
 	bar.offset_bottom = -16
+	bar.offset_top = 0            # height comes from the content, growing upward
 	bar.grow_vertical = Control.GROW_DIRECTION_BEGIN
-	bar.add_theme_stylebox_override("panel", _card_style())
 	layer.add_child(bar)
 
-	var margin := _padded(12, 10)
+	var margin := _padded(16, 13)
 	bar.add_child(margin)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 8)
+	vb.add_theme_constant_override("separation", 10)
 	margin.add_child(vb)
 
 	_feedback = Label.new()
 	_feedback.text = "Type a request below, or tap a piece to drop it in.  ·  Click an item in the room to fine-tune it."
 	_feedback.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_style_label(_feedback)
+	_feedback.add_theme_font_size_override("font_size", 15)
 	vb.add_child(_feedback)
+
+	var hr := HSeparator.new()
+	vb.add_child(hr)
 
 	# Row 1 — quick-add buttons for the six built-in items (instant, no LLM).
 	var quick := HBoxContainer.new()
-	quick.add_theme_constant_override("separation", 6)
+	quick.add_theme_constant_override("separation", 7)
 	vb.add_child(quick)
-	var add_lbl := Label.new()
-	add_lbl.text = "Add:"
-	_style_label(add_lbl)
-	quick.add_child(add_lbl)
+	quick.add_child(_mini_label("ADD"))
 	for item in FurnitureLibrary.ITEMS:
 		var b := Button.new()
 		b.text = item.capitalize()
 		b.focus_mode = Control.FOCUS_NONE
+		b.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 		b.pressed.connect(_quick_add.bind(item))
 		quick.add_child(b)
 		_controls.append(b)
 
 	# Row 2 — free-text command + Send.
 	var cmd := HBoxContainer.new()
-	cmd.add_theme_constant_override("separation", 6)
+	cmd.add_theme_constant_override("separation", 8)
 	vb.add_child(cmd)
 	_input = LineEdit.new()
-	_input.placeholder_text = "Describe what you want (e.g. \"a big bookshelf on the east wall\"), then press Enter..."
-	_input.custom_minimum_size = Vector2(0, 38)
+	_input.placeholder_text = "Describe what you want — e.g. \"a big bookshelf on the east wall\" — then press Enter"
+	_input.custom_minimum_size = Vector2(0, 40)
 	_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_input.text_submitted.connect(_on_command)
 	cmd.add_child(_input)
 	_controls.append(_input)
 	_send_btn = Button.new()
-	_send_btn.text = "Send"
+	_send_btn.text = "Send  ⏎"
 	_send_btn.focus_mode = Control.FOCUS_NONE
+	_send_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_send_btn.custom_minimum_size = Vector2(96, 0)
+	_make_primary(_send_btn)
 	_send_btn.pressed.connect(func(): _on_command(_input.text))
 	cmd.add_child(_send_btn)
 	_controls.append(_send_btn)
 
-	# Row 3 — upload an image and hang it on a chosen wall.
-	var photo := HBoxContainer.new()
-	photo.add_theme_constant_override("separation", 6)
-	vb.add_child(photo)
-	var photo_lbl := Label.new()
-	photo_lbl.text = "Wall photo on"
-	_style_label(photo_lbl)
-	photo.add_child(photo_lbl)
+	# Row 3 — upload an image for a wall, or a floor plan.
+	var tools := HBoxContainer.new()
+	tools.add_theme_constant_override("separation", 7)
+	vb.add_child(tools)
+	tools.add_child(_mini_label("PHOTO"))
 	_photo_wall_btn = OptionButton.new()
 	_photo_wall_btn.focus_mode = Control.FOCUS_NONE
+	_photo_wall_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	_photo_wall_btn.add_item("Back wall")     # north
 	_photo_wall_btn.add_item("Left wall")      # west
 	_photo_wall_btn.add_item("Right wall")     # east
 	_photo_wall_btn.add_item("Front wall")     # south
-	photo.add_child(_photo_wall_btn)
+	tools.add_child(_photo_wall_btn)
 	_controls.append(_photo_wall_btn)
 	var photo_btn := Button.new()
 	photo_btn.text = "Upload image…"
 	photo_btn.focus_mode = Control.FOCUS_NONE
+	photo_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	photo_btn.pressed.connect(_open_photo_dialog)
-	photo.add_child(photo_btn)
+	tools.add_child(photo_btn)
 	_controls.append(photo_btn)
 
-	var sep := VSeparator.new()
-	photo.add_child(sep)
+	tools.add_child(_spacer())
+	tools.add_child(_mini_label("PLAN"))
 	var plan_btn := Button.new()
 	plan_btn.text = "Load floor plan…"
 	plan_btn.focus_mode = Control.FOCUS_NONE
+	plan_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	plan_btn.pressed.connect(_open_plan_dialog)
-	photo.add_child(plan_btn)
+	tools.add_child(plan_btn)
 	_controls.append(plan_btn)
 
 	_file_dialog = _make_image_dialog("Choose an image for the wall")
@@ -664,16 +694,99 @@ func _make_image_dialog(title: String) -> FileDialog:
 	return d
 
 
-## A dark, slightly translucent rounded card used behind the overlay text so it
-## reads cleanly over any camera image.
+# --- Theme & styling ------------------------------------------------------
+
+## One shared theme for the whole overlay: dark-glass panels, rounded buttons with
+## hover/press states, a focus-glow text field, and one accent colour.
+func _build_theme() -> Theme:
+	var t := Theme.new()
+	t.default_font_size = 14
+
+	var btn := _sb(UI_BTN, 8, UI_BORDER, 1, 13, 7)
+	var btn_hover := _sb(UI_BTN_HOVER, 8, UI_ACCENT, 1, 13, 7)
+	var btn_press := _sb(UI_ACCENT_PRESS, 8, UI_ACCENT_PRESS, 1, 13, 7)
+	var btn_dis := _sb(Color(0.13, 0.14, 0.18, 0.55), 8, UI_BORDER, 1, 13, 7)
+	for ty in ["Button", "OptionButton"]:
+		t.set_stylebox("normal", ty, btn)
+		t.set_stylebox("hover", ty, btn_hover)
+		t.set_stylebox("pressed", ty, btn_press)
+		t.set_stylebox("disabled", ty, btn_dis)
+		t.set_stylebox("focus", ty, StyleBoxEmpty.new())
+		t.set_color("font_color", ty, UI_TEXT)
+		t.set_color("font_hover_color", ty, Color.WHITE)
+		t.set_color("font_pressed_color", ty, UI_INK)
+		t.set_color("font_hover_pressed_color", ty, UI_INK)
+		t.set_color("font_disabled_color", ty, UI_TEXT_MUTED)
+		t.set_font_size("font_size", ty, 14)
+
+	var field := _sb(UI_FIELD, 8, UI_BORDER, 1, 13, 9)
+	var field_focus := _sb(UI_FIELD, 8, UI_ACCENT, 2, 13, 9)
+	t.set_stylebox("normal", "LineEdit", field)
+	t.set_stylebox("focus", "LineEdit", field_focus)
+	t.set_stylebox("read_only", "LineEdit", _sb(Color(0.10, 0.11, 0.15, 0.6), 8, UI_BORDER, 1, 13, 9))
+	t.set_color("font_color", "LineEdit", UI_TEXT)
+	t.set_color("font_uneditable_color", "LineEdit", UI_TEXT_MUTED)
+	t.set_color("font_placeholder_color", "LineEdit", Color(UI_TEXT_MUTED.r, UI_TEXT_MUTED.g, UI_TEXT_MUTED.b, 0.65))
+	t.set_color("caret_color", "LineEdit", UI_ACCENT)
+	t.set_color("selection_color", "LineEdit", Color(UI_ACCENT.r, UI_ACCENT.g, UI_ACCENT.b, 0.35))
+	t.set_font_size("font_size", "LineEdit", 14)
+
+	t.set_color("font_color", "Label", UI_TEXT)
+	t.set_font_size("font_size", "Label", 14)
+
+	t.set_stylebox("panel", "PanelContainer", _card_style())
+
+	var hline := StyleBoxLine.new()
+	hline.color = UI_BORDER
+	hline.thickness = 1
+	t.set_stylebox("separator", "HSeparator", hline)
+	return t
+
+
+## A dark, slightly translucent rounded card behind the overlay text.
 func _card_style() -> StyleBoxFlat:
-	var sb := StyleBoxFlat.new()
-	sb.bg_color = Color(0.07, 0.08, 0.11, 0.82)
-	sb.set_corner_radius_all(10)
-	sb.set_content_margin_all(0)
-	sb.border_color = Color(1, 1, 1, 0.12)
-	sb.set_border_width_all(1)
-	return sb
+	return _sb(UI_CARD, 14, UI_BORDER, 1, 0, 0)
+
+
+## Build a flat rounded stylebox: background, corner radius, border, content padding.
+func _sb(bg: Color, radius: int, border: Color, border_w: int, pad_h: int, pad_v: int) -> StyleBoxFlat:
+	var s := StyleBoxFlat.new()
+	s.bg_color = bg
+	s.set_corner_radius_all(radius)
+	s.border_color = border
+	s.set_border_width_all(border_w)
+	s.content_margin_left = pad_h
+	s.content_margin_right = pad_h
+	s.content_margin_top = pad_v
+	s.content_margin_bottom = pad_v
+	return s
+
+
+## Give a button the solid accent "primary" look.
+func _make_primary(b: Button) -> void:
+	b.add_theme_stylebox_override("normal", _sb(UI_ACCENT, 8, UI_ACCENT, 1, 16, 7))
+	b.add_theme_stylebox_override("hover", _sb(UI_ACCENT_HOVER, 8, UI_ACCENT_HOVER, 1, 16, 7))
+	b.add_theme_stylebox_override("pressed", _sb(UI_ACCENT_PRESS, 8, UI_ACCENT_PRESS, 1, 16, 7))
+	b.add_theme_stylebox_override("disabled", _sb(Color(UI_ACCENT.r, UI_ACCENT.g, UI_ACCENT.b, 0.35), 8, UI_BORDER, 1, 16, 7))
+	b.add_theme_color_override("font_color", UI_INK)
+	b.add_theme_color_override("font_hover_color", UI_INK)
+	b.add_theme_color_override("font_pressed_color", UI_INK)
+
+
+## A small muted section tag (e.g. "ADD"), vertically centred in its row.
+func _mini_label(txt: String) -> Label:
+	var l := Label.new()
+	l.text = txt
+	l.add_theme_color_override("font_color", UI_TEXT_MUTED)
+	l.add_theme_font_size_override("font_size", 11)
+	l.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	return l
+
+
+func _spacer() -> Control:
+	var c := Control.new()
+	c.custom_minimum_size = Vector2(10, 0)
+	return c
 
 
 func _padded(h: int, v: int) -> MarginContainer:
@@ -685,22 +798,16 @@ func _padded(h: int, v: int) -> MarginContainer:
 	return m
 
 
-func _style_label(l: Label) -> void:
-	l.add_theme_color_override("font_color", Color.WHITE)
-	l.add_theme_constant_override("outline_size", 3)
-	l.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.6))
-
-
-## kind: "info" (white), "ok" (green), "error" (amber), "think" (cyan).
+## kind: "info" (default), "ok" (green), "error" (amber), "think" (accent).
 func _set_feedback(text: String, kind: String = "info") -> void:
 	if _feedback == null:
 		return
 	_feedback.text = text
-	var col := Color.WHITE
+	var col := UI_TEXT
 	match kind:
-		"ok": col = Color(0.55, 0.95, 0.6)
-		"error": col = Color(1.0, 0.75, 0.35)
-		"think": col = Color(0.55, 0.85, 1.0)
+		"ok": col = UI_OK
+		"error": col = UI_WARN
+		"think": col = UI_ACCENT
 	_feedback.add_theme_color_override("font_color", col)
 
 
