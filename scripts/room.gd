@@ -260,10 +260,12 @@ func _on_command(text: String) -> void:
 func _scene_context() -> String:
 	var prefix := ""
 	if not _rooms.is_empty():
-		var letters: Array = []
+		var descs: Array = []
 		for r in _rooms:
-			letters.append(str(r["id"]))
-		prefix = "Floor plan loaded, rooms: %s. " % ", ".join(letters)
+			descs.append("%s=%s" % [str(r["id"]), _room_location(r)])
+		prefix = ("Floor plan loaded. Rooms and where each sits (from above): %s. " +
+			"Inside a room, wall north=that room's back, south=front, east=right, west=left; " +
+			"slot left/center/right shifts along the wall. Set 'room' to the letter the user names. ") % ", ".join(descs)
 	if _placed.is_empty():
 		return prefix + "no furniture placed yet"
 	var parts: Array = []
@@ -272,6 +274,31 @@ func _scene_context() -> String:
 		var loc: String = "room %s" % str(e["room"]) if e.get("room", null) != null else "%s %s" % [e["wall"], e["slot"]]
 		parts.append("%s (%s)" % [name, loc])
 	return prefix + "placed: " + ", ".join(parts)
+
+
+## A human-readable position for a room ("back-left", "front", "centre"), from its
+## centroid relative to the plan centre, so the model can resolve "the left room".
+func _room_location(r: Dictionary) -> String:
+	var c: Vector2 = r["center_m"]
+	var tx: float = float(_plan.get("world_w", ROOM_SIZE)) * 0.18
+	var tz: float = float(_plan.get("world_h", ROOM_SIZE)) * 0.18
+	var ns := ""
+	if c.y < -tz:
+		ns = "back"
+	elif c.y > tz:
+		ns = "front"
+	var ew := ""
+	if c.x < -tx:
+		ew = "left"
+	elif c.x > tx:
+		ew = "right"
+	if ns == "" and ew == "":
+		return "centre"
+	if ns == "":
+		return ew
+	if ew == "":
+		return ns
+	return ns + "-" + ew
 
 
 func _on_llm_result(result: Dictionary) -> void:
@@ -406,7 +433,7 @@ func _place_node(node: Node3D, wall: String, slot: String, a: Dictionary) -> voi
 			r = FloorPlan.room_by_id(_rooms, str(rid))
 		if r.is_empty():
 			r = _rooms[0]
-		_place_in_room(node, r, slot, y_rot)
+		_place_in_room(node, r, wall, slot, y_rot)
 		return
 
 	var half := ROOM_SIZE * 0.5
@@ -825,7 +852,7 @@ func _build_floor_plan(plan: Dictionary) -> void:
 		_default_room_root.visible = false
 	_clear_furniture()
 
-	_plan_root.add_child(_build_plan_floor_tex(plan))
+	_plan_root.add_child(_build_plan_floor_mesh(plan))
 	_plan_root.add_child(_build_plan_walls(plan))
 	for r in _rooms:
 		_add_room_label(r)
@@ -851,40 +878,54 @@ func _clear_furniture() -> void:
 	_placed.clear()
 
 
-## A flat quad on the floor, textured with one pixel per analysis cell: walls dark,
-## each room its own translucent colour, outside transparent.
-func _build_plan_floor_tex(plan: Dictionary) -> MeshInstance3D:
+## Flat coloured floor built one quad per cell, using the SAME cell->world mapping as
+## the walls (and as furniture placement), so the colours, the walls and the items
+## can never drift out of alignment. Rooms get their colour, walls a dark strip,
+## outside is skipped. Vertex colours avoid any texture/UV-orientation guesswork.
+func _build_plan_floor_mesh(plan: Dictionary) -> MeshInstance3D:
 	var gw: int = plan["gw"]
 	var gh: int = plan["gh"]
+	var mpp: float = plan["mpp"]
 	var state: PackedInt32Array = plan["state"]
-	var img := Image.create(gw, gh, false, Image.FORMAT_RGBA8)
+	var hw := gw * 0.5
+	var hh := gh * 0.5
+
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	for y in gh:
 		for x in gw:
 			var v := state[y * gw + x]
 			var col: Color
 			if v == FloorPlan.WALL:
-				col = Color(0.12, 0.12, 0.16, 0.96)
+				col = Color(0.12, 0.12, 0.16, 0.9)
 			elif v < 1:
-				col = Color(0, 0, 0, 0)
+				continue   # outside the building — leave the camera backdrop showing
 			else:
 				var rc: Color = _rooms[v - 1]["color"]
 				col = Color(rc.r, rc.g, rc.b, 0.5)
-			img.set_pixel(x, y, col)
+			var x0 := (x - hw) * mpp
+			var x1 := (x + 1 - hw) * mpp
+			var z0 := (y - hh) * mpp
+			var z1 := (y + 1 - hh) * mpp
+			_floor_quad(st, col, x0, x1, z0, z1, 0.012)
 
 	var mi := MeshInstance3D.new()
-	var q := QuadMesh.new()
-	q.size = Vector2(plan["world_w"], plan["world_h"])
-	mi.mesh = q
-	mi.rotation_degrees = Vector3(-90.0, 0.0, 0.0)   # lay the quad flat, image top -> -Z (north)
-	mi.position = Vector3(0.0, 0.015, 0.0)
+	mi.mesh = st.commit()
 	var m := StandardMaterial3D.new()
-	m.albedo_texture = ImageTexture.create_from_image(img)
+	m.vertex_color_use_as_albedo = true
 	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	m.cull_mode = BaseMaterial3D.CULL_DISABLED
-	m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST   # crisp cell edges
 	mi.material_override = m
 	return mi
+
+
+func _floor_quad(st: SurfaceTool, col: Color, x0: float, x1: float, z0: float, z1: float, y: float) -> void:
+	for v in [Vector3(x0, y, z0), Vector3(x0, y, z1), Vector3(x1, y, z1),
+			Vector3(x0, y, z0), Vector3(x1, y, z1), Vector3(x1, y, z0)]:
+		st.set_color(col)
+		st.set_normal(Vector3.UP)
+		st.add_vertex(v)
 
 
 ## Extrude the wall cells into low 3D walls as one mesh (only exposed faces, so the
@@ -955,21 +996,35 @@ func _add_room_label(r: Dictionary) -> void:
 	_plan_root.add_child(lbl)
 
 
-## Seat a node inside a labelled room: centred, nudged along the room's width for a
-## left/right slot, and kept inside the room's bounds for its own size.
-func _place_in_room(node: Node3D, r: Dictionary, slot: String, y_rot: float) -> void:
+## Seat a node inside a labelled room, honouring the wall + slot the same way the
+## default square room does, but scoped to this room's bounds: north/south/east/west
+## seat flush against that side of the room (inset by the item's own half-depth so it
+## doesn't clip), slot shifts it along that wall, and it's kept inside the room.
+func _place_in_room(node: Node3D, r: Dictionary, wall: String, slot: String, y_rot: float) -> void:
 	var b: Rect2 = r["bounds_m"]
-	var c: Vector2 = r["center_m"]
 	var ext := _rotated_half_extents(node, y_rot)
-	var off := 0.0
-	if b.size.x > ext.x * 2.0 + 0.3:
-		match slot:
-			"left": off = -b.size.x * 0.28
-			"right": off = b.size.x * 0.28
-	var pos := Vector3(c.x + off, 0.0, c.y)
-	var inset := 0.05
-	pos.x = clampf(pos.x, b.position.x + ext.x + inset, b.position.x + b.size.x - ext.x - inset)
-	pos.z = clampf(pos.z, b.position.y + ext.y + inset, b.position.y + b.size.y - ext.y - inset)
+	var gap := 0.06
+	# Valid centre range for the item inside the room (min/max it can sit at).
+	var x_lo := b.position.x + gap + ext.x
+	var x_hi := b.position.x + b.size.x - gap - ext.x
+	var z_lo := b.position.y + gap + ext.y
+	var z_hi := b.position.y + b.size.y - gap - ext.y
+	var cx := (b.position.x + b.size.x * 0.5)
+	var cz := (b.position.y + b.size.y * 0.5)
+	var sgn := _slot_sign(slot)
+	var along_x := sgn * b.size.x * 0.3   # slot offset along a north/south wall
+	var along_z := sgn * b.size.y * 0.3   # slot offset along an east/west wall
+
+	var pos: Vector3
+	match wall:
+		"north": pos = Vector3(cx + along_x, 0.0, z_lo)                 # back wall of the room
+		"south": pos = Vector3(cx + along_x, 0.0, z_hi)                 # front wall
+		"east": pos = Vector3(x_hi, 0.0, cz + along_z)                  # right wall
+		"west": pos = Vector3(x_lo, 0.0, cz + along_z)                  # left wall
+		_: pos = Vector3(cx + along_x, 0.0, cz)                         # centre of the room
+	# Clamp inside the room (guard tiny rooms where the range inverts -> centre).
+	pos.x = clampf(pos.x, x_lo, x_hi) if x_lo <= x_hi else cx
+	pos.z = clampf(pos.z, z_lo, z_hi) if z_lo <= z_hi else cz
 	node.position = pos
 
 

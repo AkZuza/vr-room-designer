@@ -209,14 +209,15 @@ static func _detect_slot(t: String) -> String:
 
 ## Slot only when the user names one; "" otherwise.
 static func _detect_slot_opt(t: String) -> String:
-	if t.contains("corner"):
-		return "left"
 	# Ignore "left wall"/"right wall" so they don't also read as a slot.
 	var s := t.replace("left wall", "").replace("right wall", "")
+	# A named side wins, including "right corner" / "left corner".
 	if s.contains("left"):
 		return "left"
 	if s.contains("right"):
 		return "right"
+	if t.contains("corner"):
+		return "left"   # a bare "corner" -> pick the left one
 	if s.contains("middle") or s.contains("center") or s.contains("centre"):
 		return "center"
 	return ""
