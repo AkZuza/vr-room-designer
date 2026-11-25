@@ -44,6 +44,7 @@ static func parse(text: String) -> Dictionary:
 		"scale": _detect_scale(t),
 		"label": _detect_label(t, model),
 		"model": model,
+		"room": _detect_room(t),
 	}
 	return {"actions": [action], "note": ""}
 
@@ -66,7 +67,18 @@ static func detect_signals(original: String) -> Dictionary:
 		"rotation_deg": _detect_rotation(t),
 		"scale": _detect_scale(t),
 		"model": model,
+		"room": _detect_room(t),
 	}
+
+
+## A room reference like "room b", "in room C", or "into A". Returns "" if none.
+static func _detect_room(t: String) -> String:
+	var rx := RegEx.new()
+	rx.compile("\\broom\\s+([a-z])\\b")
+	var m := rx.search(t)
+	if m != null:
+		return m.get_string(1).to_upper()
+	return ""
 
 
 ## Parse explicit floor coordinates: "x 1.2 z -0.5", "x=1.2, z=-0.5", "at 1,-0.5".

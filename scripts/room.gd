@@ -17,6 +17,7 @@ extends Node3D
 const FurnitureLibrary := preload("res://scripts/furniture_library.gd")
 const CommandParser := preload("res://scripts/command_parser.gd")
 const ModelLoader := preload("res://scripts/model_loader.gd")
+const FloorPlan := preload("res://scripts/floor_plan.gd")
 
 const ROOM_SIZE := 4.0          # metres (square footprint)
 const WALL_HEIGHT := 2.5
@@ -50,6 +51,7 @@ var _input: LineEdit
 var _send_btn: Button
 var _photo_wall_btn: OptionButton
 var _file_dialog: FileDialog
+var _plan_dialog: FileDialog
 var _controls: Array[Control] = []   # inputs disabled while the LLM is thinking
 var _active := false
 
@@ -70,6 +72,13 @@ var _next_req := 0
 # Selection + keyboard fine-placement.
 var _selected: Node3D = null
 var _sel_box: MeshInstance3D = null
+
+# Floor plan (generated from an uploaded top-down image). When a plan is loaded the
+# default square room is hidden and placement is done inside the labelled rooms.
+var _default_room_root: Node3D = null
+var _plan_root: Node3D = null
+var _plan: Dictionary = {}
+var _rooms: Array = []
 
 # Orbit state (camera is spherical around _target).
 var _target := Vector3(0.0, 0.9, 0.0)
@@ -167,6 +176,9 @@ func _setup_camera() -> void:
 
 
 func _build_room() -> void:
+	_default_room_root = Node3D.new()
+	_default_room_root.name = "DefaultRoom"
+	add_child(_default_room_root)
 	var half := ROOM_SIZE * 0.5
 
 	var floor_mesh := MeshInstance3D.new()
@@ -175,7 +187,7 @@ func _build_room() -> void:
 	floor_mesh.mesh = fbox
 	floor_mesh.position = Vector3(0.0, -0.02, 0.0)
 	floor_mesh.material_override = _room_material(Color(0.25, 0.7, 0.95), 0.22)
-	add_child(floor_mesh)
+	_default_room_root.add_child(floor_mesh)
 
 	var wall_col := Color(0.55, 0.8, 1.0)
 	_add_wall(Vector3(0.0, WALL_HEIGHT * 0.5, -half), Vector3(ROOM_SIZE, WALL_HEIGHT, 0.04), wall_col)
@@ -184,10 +196,10 @@ func _build_room() -> void:
 	_add_wall(Vector3(-half, WALL_HEIGHT * 0.5, 0.0), Vector3(0.04, WALL_HEIGHT, ROOM_SIZE), wall_col)
 
 	var edge_col := Color(0.3, 0.9, 1.0)
-	_add_box(self, Vector3(0.0, 0.01, -half), Vector3(ROOM_SIZE, 0.03, 0.06), _solid_material(edge_col))
-	_add_box(self, Vector3(0.0, 0.01, half), Vector3(ROOM_SIZE, 0.03, 0.06), _solid_material(edge_col))
-	_add_box(self, Vector3(half, 0.01, 0.0), Vector3(0.06, 0.03, ROOM_SIZE), _solid_material(edge_col))
-	_add_box(self, Vector3(-half, 0.01, 0.0), Vector3(0.06, 0.03, ROOM_SIZE), _solid_material(edge_col))
+	_add_box(_default_room_root, Vector3(0.0, 0.01, -half), Vector3(ROOM_SIZE, 0.03, 0.06), _solid_material(edge_col))
+	_add_box(_default_room_root, Vector3(0.0, 0.01, half), Vector3(ROOM_SIZE, 0.03, 0.06), _solid_material(edge_col))
+	_add_box(_default_room_root, Vector3(half, 0.01, 0.0), Vector3(0.06, 0.03, ROOM_SIZE), _solid_material(edge_col))
+	_add_box(_default_room_root, Vector3(-half, 0.01, 0.0), Vector3(0.06, 0.03, ROOM_SIZE), _solid_material(edge_col))
 
 
 func _add_wall(pos: Vector3, size: Vector3, col: Color) -> void:
@@ -197,7 +209,7 @@ func _add_wall(pos: Vector3, size: Vector3, col: Color) -> void:
 	wall.mesh = box
 	wall.position = pos
 	wall.material_override = _room_material(col, 0.12)
-	add_child(wall)
+	_default_room_root.add_child(wall)
 
 
 func _add_box(parent: Node, pos: Vector3, size: Vector3, mat: Material) -> void:
@@ -246,13 +258,20 @@ func _on_command(text: String) -> void:
 ## A short description of what's already in the room, so the LLM can resolve
 ## references like "it" or "the chair" and avoid duplicate placements.
 func _scene_context() -> String:
+	var prefix := ""
+	if not _rooms.is_empty():
+		var letters: Array = []
+		for r in _rooms:
+			letters.append(str(r["id"]))
+		prefix = "Floor plan loaded, rooms: %s. " % ", ".join(letters)
 	if _placed.is_empty():
-		return "the room is empty"
+		return prefix + "no furniture placed yet"
 	var parts: Array = []
 	for e in _placed:
 		var name: String = e.get("label", "") if e.get("label", "") != "" else e["item"]
-		parts.append("%s (%s %s)" % [name, e["wall"], e["slot"]])
-	return ", ".join(parts)
+		var loc: String = "room %s" % str(e["room"]) if e.get("room", null) != null else "%s %s" % [e["wall"], e["slot"]]
+		parts.append("%s (%s)" % [name, loc])
+	return prefix + "placed: " + ", ".join(parts)
 
 
 func _on_llm_result(result: Dictionary) -> void:
@@ -303,7 +322,8 @@ func _apply_action(a: Dictionary) -> String:
 			_place_node(e.node, wall, slot, a)
 			e.wall = wall
 			e.slot = slot
-			return "Moved the %s %s." % [_name_of(item, label), _describe(wall, slot)]
+			e["room"] = a.get("room", null)
+			return "Moved the %s %s." % [_name_of(item, label), _describe(wall, slot, a.get("room", null))]
 		_:
 			return _add_item(a, "Placed")
 
@@ -327,8 +347,8 @@ func _add_item(a: Dictionary, verb: String) -> String:
 	_apply_scale(node, a.get("scale", null))
 	add_child(node)
 	_place_node(node, wall, slot, a)
-	_placed.append({"item": item, "label": label, "node": node, "wall": wall, "slot": slot})
-	return "%s a %s %s." % [verb, _name_of(item, label), _describe(wall, slot)]
+	_placed.append({"item": item, "label": label, "node": node, "wall": wall, "slot": slot, "room": a.get("room", null)})
+	return "%s a %s %s." % [verb, _name_of(item, label), _describe(wall, slot, a.get("room", null))]
 
 
 func _on_model_loaded(result: Dictionary) -> void:
@@ -354,8 +374,8 @@ func _on_model_loaded(result: Dictionary) -> void:
 		suffix = "  (couldn't load the model: %s — used a %s instead)" % [str(result.get("error", "error")), item]
 	add_child(node)
 	_place_node(node, wall, slot, a)
-	_placed.append({"item": item, "label": label, "node": node, "wall": wall, "slot": slot})
-	_set_feedback("%s a %s %s.%s" % [job["verb"], _name_of(item, label), _describe(wall, slot), suffix])
+	_placed.append({"item": item, "label": label, "node": node, "wall": wall, "slot": slot, "room": a.get("room", null)})
+	_set_feedback("%s a %s %s.%s" % [job["verb"], _name_of(item, label), _describe(wall, slot, a.get("room", null)), suffix])
 
 
 func _apply_scale(node: Node3D, scale) -> void:
@@ -375,6 +395,18 @@ func _place_node(node: Node3D, wall: String, slot: String, a: Dictionary) -> voi
 	var z = a.get("z", null)
 	if x != null and z != null:
 		node.position = _clamp_pos(Vector3(float(x), 0.0, float(z)), node, y_rot)
+		return
+
+	# With a floor plan loaded, place inside a labelled room (the one named, or A by
+	# default) instead of against the default square room's walls.
+	if not _rooms.is_empty():
+		var rid = a.get("room", null)
+		var r: Dictionary = {}
+		if rid != null:
+			r = FloorPlan.room_by_id(_rooms, str(rid))
+		if r.is_empty():
+			r = _rooms[0]
+		_place_in_room(node, r, slot, y_rot)
 		return
 
 	var half := ROOM_SIZE * 0.5
@@ -410,10 +442,15 @@ func _rotated_half_extents(node: Node3D, y_rot_deg: float) -> Vector2:
 
 
 func _clamp_pos(pos: Vector3, node: Node3D, y_rot_deg: float) -> Vector3:
-	var half := ROOM_SIZE * 0.5
+	# Keep items inside the plan footprint when one is loaded, else the square room.
+	var halfx := ROOM_SIZE * 0.5
+	var halfz := ROOM_SIZE * 0.5
+	if not _plan.is_empty():
+		halfx = float(_plan["world_w"]) * 0.5
+		halfz = float(_plan["world_h"]) * 0.5
 	var ext := _rotated_half_extents(node, y_rot_deg)
-	pos.x = clampf(pos.x, -half + WALL_GAP + ext.x, half - WALL_GAP - ext.x)
-	pos.z = clampf(pos.z, -half + WALL_GAP + ext.y, half - WALL_GAP - ext.y)
+	pos.x = clampf(pos.x, -halfx + WALL_GAP + ext.x, halfx - WALL_GAP - ext.x)
+	pos.z = clampf(pos.z, -halfz + WALL_GAP + ext.y, halfz - WALL_GAP - ext.y)
 	pos.y = 0.0
 	return pos
 
@@ -429,7 +466,16 @@ func _name_of(item: String, label: String) -> String:
 	return label if label != "" else item
 
 
-func _describe(wall: String, slot: String) -> String:
+func _describe(wall: String, slot: String, room = null) -> String:
+	# With a floor plan, everything is placed by room; name it (defaulting to A).
+	if not _rooms.is_empty():
+		var rid: String = str(room).to_upper() if room != null else str(_rooms[0]["id"])
+		var side := ""
+		if slot == "left":
+			side = " (left side)"
+		elif slot == "right":
+			side = " (right side)"
+		return "in room %s%s" % [rid, side]
 	if wall == "center":
 		return "in the center" if slot == "center" else "in the center (%s)" % slot
 	if slot == "center":
@@ -561,16 +607,34 @@ func _build_ui() -> void:
 	photo.add_child(photo_btn)
 	_controls.append(photo_btn)
 
-	_file_dialog = FileDialog.new()
-	_file_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
-	_file_dialog.access = FileDialog.ACCESS_FILESYSTEM
-	_file_dialog.use_native_dialog = true
-	_file_dialog.title = "Choose an image for the wall"
-	_file_dialog.add_filter("*.png,*.jpg,*.jpeg,*.webp,*.bmp", "Images")
+	var sep := VSeparator.new()
+	photo.add_child(sep)
+	var plan_btn := Button.new()
+	plan_btn.text = "Load floor plan…"
+	plan_btn.focus_mode = Control.FOCUS_NONE
+	plan_btn.pressed.connect(_open_plan_dialog)
+	photo.add_child(plan_btn)
+	_controls.append(plan_btn)
+
+	_file_dialog = _make_image_dialog("Choose an image for the wall")
 	_file_dialog.file_selected.connect(_on_photo_chosen)
 	layer.add_child(_file_dialog)
 
+	_plan_dialog = _make_image_dialog("Choose a top-down floor-plan image")
+	_plan_dialog.file_selected.connect(_on_plan_chosen)
+	layer.add_child(_plan_dialog)
+
 	_input.grab_focus()
+
+
+func _make_image_dialog(title: String) -> FileDialog:
+	var d := FileDialog.new()
+	d.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+	d.access = FileDialog.ACCESS_FILESYSTEM
+	d.use_native_dialog = true
+	d.title = title
+	d.add_filter("*.png,*.jpg,*.jpeg,*.webp,*.bmp", "Images")
+	return d
 
 
 ## A dark, slightly translucent rounded card used behind the overlay text so it
@@ -711,6 +775,186 @@ func _photo_material(col: Color) -> StandardMaterial3D:
 	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	m.cull_mode = BaseMaterial3D.CULL_DISABLED
 	return m
+
+
+# --- Floor plan -----------------------------------------------------------
+
+func _open_plan_dialog() -> void:
+	if _plan_dialog != null:
+		_plan_dialog.popup_centered(Vector2i(840, 560))
+
+
+func _on_plan_chosen(path: String) -> void:
+	var img := Image.new()
+	if img.load(path) != OK:
+		_set_feedback("Couldn't read that image: %s" % path.get_file(), "error")
+		return
+	var plan := FloorPlan.analyze(img)
+	if not plan.get("ok", false):
+		_set_feedback("Floor plan: %s" % str(plan.get("error", "could not read it")), "error")
+		return
+	_build_floor_plan(plan)
+
+
+## Replace the default square room with geometry + labels generated from the plan.
+func _build_floor_plan(plan: Dictionary) -> void:
+	_plan = plan
+	_rooms = plan["rooms"]
+	if _plan_root != null:
+		_plan_root.queue_free()
+	_plan_root = Node3D.new()
+	_plan_root.name = "FloorPlan"
+	add_child(_plan_root)
+	if _default_room_root != null:
+		_default_room_root.visible = false
+	_clear_furniture()
+
+	_plan_root.add_child(_build_plan_floor_tex(plan))
+	_plan_root.add_child(_build_plan_walls(plan))
+	for r in _rooms:
+		_add_room_label(r)
+
+	# Pull the camera back and tilt it down so the whole plan reads at a glance.
+	_target = Vector3(0.0, 0.3, 0.0)
+	_distance = clampf(maxf(plan["world_w"], plan["world_h"]) * 1.3, 4.0, 14.0)
+	_pitch = 0.95
+	_update_camera_transform()
+
+	var letters: Array = []
+	for r in _rooms:
+		letters.append(str(r["id"]))
+	_set_feedback("Floor plan loaded — %d room(s): %s.  ·  Try: \"put a sofa in room %s\"" % [
+		_rooms.size(), ", ".join(letters), letters[0]], "ok")
+
+
+func _clear_furniture() -> void:
+	_deselect()
+	for e in _placed:
+		if is_instance_valid(e["node"]):
+			e["node"].queue_free()
+	_placed.clear()
+
+
+## A flat quad on the floor, textured with one pixel per analysis cell: walls dark,
+## each room its own translucent colour, outside transparent.
+func _build_plan_floor_tex(plan: Dictionary) -> MeshInstance3D:
+	var gw: int = plan["gw"]
+	var gh: int = plan["gh"]
+	var state: PackedInt32Array = plan["state"]
+	var img := Image.create(gw, gh, false, Image.FORMAT_RGBA8)
+	for y in gh:
+		for x in gw:
+			var v := state[y * gw + x]
+			var col: Color
+			if v == FloorPlan.WALL:
+				col = Color(0.12, 0.12, 0.16, 0.96)
+			elif v < 1:
+				col = Color(0, 0, 0, 0)
+			else:
+				var rc: Color = _rooms[v - 1]["color"]
+				col = Color(rc.r, rc.g, rc.b, 0.5)
+			img.set_pixel(x, y, col)
+
+	var mi := MeshInstance3D.new()
+	var q := QuadMesh.new()
+	q.size = Vector2(plan["world_w"], plan["world_h"])
+	mi.mesh = q
+	mi.rotation_degrees = Vector3(-90.0, 0.0, 0.0)   # lay the quad flat, image top -> -Z (north)
+	mi.position = Vector3(0.0, 0.015, 0.0)
+	var m := StandardMaterial3D.new()
+	m.albedo_texture = ImageTexture.create_from_image(img)
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.cull_mode = BaseMaterial3D.CULL_DISABLED
+	m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST   # crisp cell edges
+	mi.material_override = m
+	return mi
+
+
+## Extrude the wall cells into low 3D walls as one mesh (only exposed faces, so the
+## geometry stays light), short enough not to block the orbiting camera.
+func _build_plan_walls(plan: Dictionary) -> MeshInstance3D:
+	var gw: int = plan["gw"]
+	var gh: int = plan["gh"]
+	var mpp: float = plan["mpp"]
+	var state: PackedInt32Array = plan["state"]
+	var hw := gw * 0.5
+	var hh := gh * 0.5
+	var height := FloorPlan.WALL_HEIGHT
+
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for y in gh:
+		for x in gw:
+			if state[y * gw + x] != FloorPlan.WALL:
+				continue
+			var x0 := (x - hw) * mpp
+			var x1 := (x + 1 - hw) * mpp
+			var z0 := (y - hh) * mpp
+			var z1 := (y + 1 - hh) * mpp
+			_quad3(st, Vector3(x0, height, z0), Vector3(x0, height, z1), Vector3(x1, height, z1), Vector3(x1, height, z0), Vector3.UP)
+			if not _is_wall(state, gw, gh, x, y - 1):
+				_quad3(st, Vector3(x0, 0, z0), Vector3(x1, 0, z0), Vector3(x1, height, z0), Vector3(x0, height, z0), Vector3(0, 0, -1))
+			if not _is_wall(state, gw, gh, x, y + 1):
+				_quad3(st, Vector3(x1, 0, z1), Vector3(x0, 0, z1), Vector3(x0, height, z1), Vector3(x1, height, z1), Vector3(0, 0, 1))
+			if not _is_wall(state, gw, gh, x - 1, y):
+				_quad3(st, Vector3(x0, 0, z1), Vector3(x0, 0, z0), Vector3(x0, height, z0), Vector3(x0, height, z1), Vector3(-1, 0, 0))
+			if not _is_wall(state, gw, gh, x + 1, y):
+				_quad3(st, Vector3(x1, 0, z0), Vector3(x1, 0, z1), Vector3(x1, height, z1), Vector3(x1, height, z0), Vector3(1, 0, 0))
+
+	var mi := MeshInstance3D.new()
+	mi.mesh = st.commit()
+	var m := StandardMaterial3D.new()
+	m.albedo_color = Color(0.62, 0.82, 1.0, 0.5)
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.cull_mode = BaseMaterial3D.CULL_DISABLED
+	mi.material_override = m
+	return mi
+
+
+func _is_wall(state: PackedInt32Array, gw: int, gh: int, x: int, y: int) -> bool:
+	if x < 0 or x >= gw or y < 0 or y >= gh:
+		return false
+	return state[y * gw + x] == FloorPlan.WALL
+
+
+func _quad3(st: SurfaceTool, a: Vector3, b: Vector3, c: Vector3, d: Vector3, n: Vector3) -> void:
+	st.set_normal(n)
+	for v in [a, b, c, a, c, d]:
+		st.add_vertex(v)
+
+
+func _add_room_label(r: Dictionary) -> void:
+	var lbl := Label3D.new()
+	lbl.text = str(r["id"])
+	lbl.font_size = 200
+	lbl.pixel_size = 0.0035
+	lbl.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	lbl.modulate = Color.WHITE
+	lbl.outline_size = 28
+	lbl.outline_modulate = Color(0, 0, 0, 0.9)
+	lbl.no_depth_test = true
+	var c: Vector2 = r["center_m"]
+	lbl.position = Vector3(c.x, 0.9, c.y)
+	_plan_root.add_child(lbl)
+
+
+## Seat a node inside a labelled room: centred, nudged along the room's width for a
+## left/right slot, and kept inside the room's bounds for its own size.
+func _place_in_room(node: Node3D, r: Dictionary, slot: String, y_rot: float) -> void:
+	var b: Rect2 = r["bounds_m"]
+	var c: Vector2 = r["center_m"]
+	var ext := _rotated_half_extents(node, y_rot)
+	var off := 0.0
+	if b.size.x > ext.x * 2.0 + 0.3:
+		match slot:
+			"left": off = -b.size.x * 0.28
+			"right": off = b.size.x * 0.28
+	var pos := Vector3(c.x + off, 0.0, c.y)
+	var inset := 0.05
+	pos.x = clampf(pos.x, b.position.x + ext.x + inset, b.position.x + b.size.x - ext.x - inset)
+	pos.z = clampf(pos.z, b.position.y + ext.y + inset, b.position.y + b.size.y - ext.y - inset)
+	node.position = pos
 
 
 # --- Camera feed ----------------------------------------------------------

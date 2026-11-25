@@ -40,8 +40,9 @@ const SCHEMA := {
 					"scale": {"type": ["number", "null"]},
 					"label": {"type": ["string", "null"]},
 					"model": {"type": ["string", "null"]},
+					"room": {"type": ["string", "null"]},
 				},
-				"required": ["op", "item", "wall", "slot", "x", "z", "rotation_deg", "scale", "label", "model"],
+				"required": ["op", "item", "wall", "slot", "x", "z", "rotation_deg", "scale", "label", "model", "room"],
 				"additionalProperties": false,
 			},
 		},
@@ -63,6 +64,7 @@ Per action:
 - scale: size multiplier — 2 = twice as big, 0.5 = half. Read "big/large" as 1.5, "huge" as 2, "small" as 0.6, "tiny" as 0.4. null for normal size.
 - label: a short name when the user names a specific object (e.g. "reading lamp", "potted plant"); otherwise null.
 - model: a URL (ending .glb or .gltf) or a local file path when the user provides one to download or load; otherwise null.
+- room: a single letter (A, B, C, …) when a floor plan is loaded and the user names a room ("in room B", "put it in C"); otherwise null. The context lists the available room letters. When a room is given, wall/slot still choose the spot inside that room.
 
 Rules:
 - Emit exactly one action per thing the user asks to place, move, or remove — and NOTHING for things they only mention or already have. "add a lamp" = 1 action; "add a lamp and a chair" = 2.
@@ -79,45 +81,52 @@ const EXAMPLES := [
 	{
 		"user": "put a cosy armchair in the left corner",
 		"assistant": {"actions": [
-			{"op": "add", "item": "chair", "wall": "north", "slot": "left", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": null, "model": null},
+			{"op": "add", "item": "chair", "wall": "north", "slot": "left", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": null, "model": null, "room": null},
 		]},
 	},
 	{
 		"user": "add a big bookshelf on the right wall and move the sofa to the front",
 		"assistant": {"actions": [
-			{"op": "add", "item": "shelf", "wall": "east", "slot": "center", "x": null, "z": null, "rotation_deg": null, "scale": 1.5, "label": null, "model": null},
-			{"op": "move", "item": "sofa", "wall": "south", "slot": "center", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": null, "model": null},
+			{"op": "add", "item": "shelf", "wall": "east", "slot": "center", "x": null, "z": null, "rotation_deg": null, "scale": 1.5, "label": null, "model": null, "room": null},
+			{"op": "move", "item": "sofa", "wall": "south", "slot": "center", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": null, "model": null, "room": null},
 		]},
 	},
 	{
 		"user": "load a plant from https://example.com/plant.glb in the middle",
 		"assistant": {"actions": [
-			{"op": "add", "item": "lamp", "wall": "center", "slot": "center", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": "plant", "model": "https://example.com/plant.glb"},
+			{"op": "add", "item": "lamp", "wall": "center", "slot": "center", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": "plant", "model": "https://example.com/plant.glb", "room": null},
 		]},
 	},
 	{
 		"user": "place a table at x 1.2 z -0.5 turned 45 degrees",
 		"assistant": {"actions": [
-			{"op": "add", "item": "table", "wall": "center", "slot": "center", "x": 1.2, "z": -0.5, "rotation_deg": 45.0, "scale": null, "label": null, "model": null},
+			{"op": "add", "item": "table", "wall": "center", "slot": "center", "x": 1.2, "z": -0.5, "rotation_deg": 45.0, "scale": null, "label": null, "model": null, "room": null},
 		]},
 	},
 	{
 		"user": "remove the lamp",
 		"assistant": {"actions": [
-			{"op": "remove", "item": "lamp", "wall": "north", "slot": "center", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": null, "model": null},
+			{"op": "remove", "item": "lamp", "wall": "north", "slot": "center", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": null, "model": null, "room": null},
 		]},
 	},
 	{
 		"user": "move it to the right",
 		"assistant": {"actions": [
-			{"op": "move", "item": "sofa", "wall": "north", "slot": "right", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": null, "model": null},
+			{"op": "move", "item": "sofa", "wall": "north", "slot": "right", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": null, "model": null, "room": null},
 		]},
 	},
 	{
 		"user": "put a tiny stool in the middle of the room and a desk against the left wall",
 		"assistant": {"actions": [
-			{"op": "add", "item": "chair", "wall": "center", "slot": "center", "x": null, "z": null, "rotation_deg": null, "scale": 0.4, "label": null, "model": null},
-			{"op": "add", "item": "table", "wall": "west", "slot": "center", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": null, "model": null},
+			{"op": "add", "item": "chair", "wall": "center", "slot": "center", "x": null, "z": null, "rotation_deg": null, "scale": 0.4, "label": null, "model": null, "room": null},
+			{"op": "add", "item": "table", "wall": "west", "slot": "center", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": null, "model": null, "room": null},
+		]},
+	},
+	{
+		"user": "put a sofa in room B and a lamp in the corner of room C",
+		"assistant": {"actions": [
+			{"op": "add", "item": "sofa", "wall": "north", "slot": "center", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": null, "model": null, "room": "B"},
+			{"op": "add", "item": "lamp", "wall": "north", "slot": "left", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": null, "model": null, "room": "C"},
 		]},
 	},
 	{
@@ -180,6 +189,7 @@ static func _clean_action(r: Dictionary) -> Dictionary:
 		"scale": _scale_or_null(r.get("scale", null)),
 		"label": _str_or_null(r.get("label", null)),
 		"model": _str_or_null(r.get("model", null)),
+		"room": _room_or_null(r.get("room", null)),
 	}
 
 
@@ -205,6 +215,8 @@ static func _ground(a: Dictionary, text: String) -> void:
 		a["wall"] = "center"
 	if sig["model"] != null and sig["model"] != "":
 		a["model"] = sig["model"]
+	if sig["room"] != null and sig["room"] != "":
+		a["room"] = sig["room"]
 
 
 static func _num_or_null(v) -> Variant:
@@ -230,6 +242,16 @@ static func _scale_or_null(v) -> Variant:
 static func _str_or_null(v) -> Variant:
 	if typeof(v) == TYPE_STRING and (v as String).strip_edges() != "":
 		return (v as String).strip_edges()
+	return null
+
+
+## A room reference is a single letter; normalise to upper-case, else null.
+static func _room_or_null(v) -> Variant:
+	if typeof(v) != TYPE_STRING:
+		return null
+	var s := (v as String).strip_edges().to_upper()
+	if s.length() == 1 and s >= "A" and s <= "Z":
+		return s
 	return null
 
 

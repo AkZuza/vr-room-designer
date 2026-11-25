@@ -18,6 +18,7 @@ Built with **Blender** (furniture assets) + **Godot 4.7** (engine) + the
 | 5 | add / move / remove + full furniture set | ✅ done |
 | 6 | load real `.glb` models (URL or path) + precise placement | ✅ done |
 | 7 | upload an image → hang it as a wall photo + UI polish + grounded LLM | ✅ done |
+| 8 | upload a top-down floor plan → labelled rooms (A, B, C…) + place by room | ✅ done |
 
 Step 3 already supports **add / move / remove** and all six built-in types
 (sofa, chair, table, bed, lamp, shelf) as Godot box primitives. Step 4 adds the
@@ -97,6 +98,29 @@ Pick a wall in the **Wall photo on** dropdown (back / left / right / front), cli
 image is loaded locally (never uploaded anywhere), aspect-corrected, framed, and
 hung flat against that wall facing into the room. Click it and press **Delete** to
 take it down. Only the pixels are read — no file is executed.
+
+### Floor plans → rooms A, B, C
+
+Click **Load floor plan…** and choose a **top-down plan image** (walls as dark
+lines on a light background works best). The app, entirely offline:
+
+1. downscales the image and thresholds dark pixels as walls,
+2. flood-fills the space reachable from the border as "outside",
+3. labels each remaining enclosed region as a room, dropping specks,
+4. names the rooms **A, B, C…** in reading order (top-to-bottom, left-to-right),
+5. maps everything into world metres.
+
+The square room is replaced by the generated plan: coloured floor regions, low
+extruded walls, and a floating **A / B / C** label floating over each room. Then
+place furniture **by room**:
+
+- `put a sofa in room B`
+- `add a lamp in the corner of room C`
+- `add a big table in room A on the left`
+
+A command with no room named drops into room A. It's all deterministic — the same
+image always produces the same rooms. (Analysis is tuned for clean line drawings;
+a photographed or heavily shaded plan may merge or split rooms.)
 
 ### Other controls
 - **Left-drag** — orbit the camera
@@ -191,6 +215,7 @@ cgvr_lab/
 │   ├── camera_backdrop.gd        # step-1 webcam backdrop (reference)
 │   ├── furniture_library.gd      # builds each item from primitives; fit sizes + AABB utils
 │   ├── model_loader.gd           # downloads/loads a .glb/.gltf and auto-scales it
+│   ├── floor_plan.gd             # top-down image → labelled rooms (offline analysis)
 │   ├── llm_schema.gd             # shared action schema + prompt + few-shot examples
 │   ├── command_parser.gd         # offline keyword parser → action JSON
 │   ├── claude_client.gd          # Claude API path (structured outputs)
@@ -213,13 +238,14 @@ emit the identical shape, so the renderer is parser-agnostic:
 { "actions": [
     { "op": "add", "item": "sofa", "wall": "north", "slot": "center",
       "x": null, "z": null, "rotation_deg": null,
-      "scale": null, "label": null, "model": null }
+      "scale": null, "label": null, "model": null, "room": null }
 ] }
 ```
 
 `x`/`z` are exact floor metres (override wall/slot when set), `scale` is a size
-multiplier, `label` names a specific/custom object, and `model` is a `.glb`/`.gltf`
-URL or path to load instead of the box primitive. The schema, system prompt and
+multiplier, `label` names a specific/custom object, `model` is a `.glb`/`.gltf`
+URL or path to load instead of the box primitive, and `room` is a floor-plan room
+letter (A, B, C…) to place inside when a plan is loaded. The schema, system prompt and
 few-shot examples live once in `scripts/llm_schema.gd`, shared by both LLM
 clients so they can't drift. Each command also carries a short description of
 what's already in the room, so the model can resolve "move it" or "the chair".
