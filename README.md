@@ -23,6 +23,7 @@ Built with **Blender** (furniture assets) + **Godot 4.7** (engine) + the
 | 6 | load real `.glb` models (URL or path) + precise placement | ✅ done |
 | 7 | upload an image → hang it as a wall photo + UI polish + grounded LLM | ✅ done |
 | 8 | upload a top-down floor plan → labelled rooms (A, B, C…) + place by room | ✅ done |
+| 9 | single image → 3D model (local TripoSR) → placed in the room | ✅ done |
 
 Step 3 already supports **add / move / remove** and all six built-in types
 (sofa, chair, table, bed, lamp, shelf) as Godot box primitives. Step 4 adds the
@@ -126,6 +127,19 @@ A command with no room named drops into room A. It's all deterministic — the s
 image always produces the same rooms. (Analysis is tuned for clean line drawings;
 a photographed or heavily shaded plan may merge or split rooms.)
 
+### Turning a photo into a 3D model (local, offline)
+
+The **IMAGE → 3D** row generates a model from a single image using a local
+[TripoSR](https://github.com/VAST-AI-Research/TripoSR) service — no cloud, the image
+never leaves the machine. Pick what to *fit as* (so it lands at a believable size),
+click **Generate from image…**, choose a photo, and the resulting `.glb` is
+auto-scaled and dropped into the room (then clickable to nudge/rotate/resize).
+
+It needs the service running — a one-time setup, then `python serve.py`, just like
+`ollama serve`. See [`tools/image3d/setup.md`](tools/image3d/setup.md). Best results:
+one object, plain background, shot head-on (the unseen back is inferred from the one
+view). Without the service running, the button simply reports it's unreachable.
+
 ### Other controls
 - **Left-drag** — orbit the camera
 - **Wheel** — zoom
@@ -220,11 +234,16 @@ cgvr_lab/
 │   ├── furniture_library.gd      # builds each item from primitives; fit sizes + AABB utils
 │   ├── model_loader.gd           # downloads/loads a .glb/.gltf and auto-scales it
 │   ├── floor_plan.gd             # top-down image → labelled rooms (offline analysis)
+│   ├── image3d_client.gd         # sends an image to the local TripoSR service, gets a .glb
 │   ├── llm_schema.gd             # shared action schema + prompt + few-shot examples
 │   ├── command_parser.gd         # offline keyword parser → action JSON
 │   ├── claude_client.gd          # Claude API path (structured outputs)
 │   └── ollama_client.gd          # local Ollama path (structured outputs)
 ├── furniture/                    # .glb files from Blender (optional local assets)
+├── tools/
+│   └── image3d/                  # local single-image → 3D (.glb) service (TripoSR)
+│       ├── serve.py              #   POST an image → get a .glb back
+│       └── setup.md              #   how to install & run it
 └── config/
     ├── secrets.example.cfg       # copy to secrets.cfg, add your Claude key
     └── secrets.cfg               # git-ignored (your key)

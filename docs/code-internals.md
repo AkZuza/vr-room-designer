@@ -401,7 +401,34 @@ Scopes the default room's wall-seating to one room's `bounds_m`:
 
 ---
 
-## 14. Invariants & gotchas (for anyone extending this)
+## 14. Single image → 3D model (`image3d_client.gd` + `tools/image3d/serve.py`)
+
+A single photo becomes a placed 3D model, offline, via a local **TripoSR** service.
+
+- **Service** (`tools/image3d/serve.py`) — a stdlib HTTP server that loads TripoSR
+  once (CUDA if available, else CPU; marching-cubes resolution 128 to fit a 4 GB GPU).
+  `POST /generate` reads the raw image bytes, removes the background (`rembg`),
+  composites onto grey, runs the model, extracts a vertex-coloured mesh, orients it
+  Y-up, and returns a binary `.glb`. Requests are serialised with a lock (shared
+  model + limited VRAM). Like `ollama serve`, it stays running and nothing leaves the
+  machine.
+- **Client** (`image3d_client.gd`) — mirrors the LLM clients: `configure(host)`,
+  `request(id, image_bytes)`, a `completed({ok, id, bytes, error})` signal. It POSTs
+  the bytes with `HTTPRequest.request_raw` (a 10-minute timeout, since CPU generation
+  is slow) and returns the `.glb` bytes.
+- **Integration** (`room.gd`) — the **IMAGE → 3D** row: a "fit as" `OptionButton`
+  (which built-in type's size to match) and a *Generate from image…* button.
+  `_on_make3d_chosen` reads the file's bytes, stashes placement params under a request
+  id in `_pending_models` (reusing the custom-model pipeline), and calls
+  `_image3d.request`. `_on_image3d_result` hands the returned bytes to
+  `ModelLoader.load_from_buffer`, which builds the node (`_build_from_buffer`),
+  enables vertex colours on its materials (so TripoSR's per-vertex colour shows), and
+  emits `loaded` — so the existing `_on_model_loaded` places and registers it exactly
+  like a downloaded `.glb`. Any failure (service down, bad image) is reported, never
+  fatal. The host is overridable via `[image3d] host` in `secrets.cfg`.
+
+
+## 15. Invariants & gotchas (for anyone extending this)
 
 - **One action shape, everywhere.** The keyword parser, both LLM clients, and the
   renderer all speak the same JSON. Add a field → update `SCHEMA` (+ `required`), the

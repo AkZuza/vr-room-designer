@@ -46,6 +46,33 @@ func load_model(id: int, source: String, item: String, scale) -> void:
 		_finish_local(id, source, item, scale)
 
 
+## Build a node from an in-memory .glb buffer (e.g. one generated from an image by
+## the TripoSR service), normalised like any other model. Emits `loaded`.
+func load_from_buffer(id: int, bytes: PackedByteArray, item: String, scale) -> void:
+	if bytes.is_empty():
+		loaded.emit({"ok": false, "id": id, "node": null, "error": "empty model data"})
+		return
+	var node := _build_from_buffer(bytes, ".glb", item, scale)
+	if node == null:
+		loaded.emit({"ok": false, "id": id, "node": null, "error": "not a readable glTF model"})
+	else:
+		# TripoSR exports vertex colours; make sure they're used as albedo so the
+		# generated model shows its colour (a no-op for plain textured models).
+		_enable_vertex_colors(node)
+		loaded.emit({"ok": true, "id": id, "node": node, "error": ""})
+
+
+static func _enable_vertex_colors(node: Node) -> void:
+	if node is MeshInstance3D and (node as MeshInstance3D).mesh != null:
+		var mesh := (node as MeshInstance3D).mesh
+		for i in range(mesh.get_surface_count()):
+			var mat := mesh.surface_get_material(i)
+			if mat is StandardMaterial3D:
+				(mat as StandardMaterial3D).vertex_color_use_as_albedo = true
+	for c in node.get_children():
+		_enable_vertex_colors(c)
+
+
 func _drain_queue() -> void:
 	if _busy or _pending.is_empty():
 		return

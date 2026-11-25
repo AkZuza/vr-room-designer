@@ -85,6 +85,12 @@ var _model_loader: Node = null
 var _pending_models: Dictionary = {}   # id -> { params..., verb }
 var _next_req := 0
 
+# Single-image → 3D (local TripoSR service). Async: POST the image, get a .glb back,
+# then load it through the same model path as a custom .glb.
+var _image3d: Node = null
+var _make3d_fit_btn: OptionButton = null
+var _make3d_dialog: FileDialog = null
+
 # Selection + keyboard fine-placement.
 var _selected: Node3D = null
 var _sel_box: MeshInstance3D = null
@@ -115,12 +121,23 @@ func _ready() -> void:
 	_model_loader = ModelLoader.new()
 	add_child(_model_loader)
 	_model_loader.loaded.connect(_on_model_loaded)
+	_image3d = preload("res://scripts/image3d_client.gd").new()
+	add_child(_image3d)
+	_image3d.completed.connect(_on_image3d_result)
+	_load_image3d()
 	_load_llm()
 	# Start with one sofa so the room isn't empty; it goes through the same path a
 	# typed command would, so it lands in the registry and can be moved/removed.
 	_apply_action({"op": "add", "item": "sofa", "wall": "north", "slot": "center", "rotation_deg": null})
 	CameraServer.set_monitoring_feeds(true)
 	_start_camera()
+
+
+func _load_image3d() -> void:
+	# Optional [image3d] host in secrets.cfg; defaults to the local TripoSR service.
+	var cfg := ConfigFile.new()
+	if cfg.load("res://config/secrets.cfg") == OK:
+		_image3d.configure(str(cfg.get_value("image3d", "host", "http://localhost:8008")))
 
 
 func _load_llm() -> void:
@@ -673,6 +690,26 @@ func _build_ui() -> void:
 	tools.add_child(plan_btn)
 	_controls.append(plan_btn)
 
+	# Row 4 — turn a single image into a 3D model (local TripoSR service).
+	var make3d := HBoxContainer.new()
+	make3d.add_theme_constant_override("separation", 7)
+	vb.add_child(make3d)
+	make3d.add_child(_mini_label("IMAGE → 3D   fit as"))
+	_make3d_fit_btn = OptionButton.new()
+	_make3d_fit_btn.focus_mode = Control.FOCUS_NONE
+	_make3d_fit_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	for item in FurnitureLibrary.ITEMS:
+		_make3d_fit_btn.add_item(item.capitalize())
+	make3d.add_child(_make3d_fit_btn)
+	_controls.append(_make3d_fit_btn)
+	var make3d_btn := Button.new()
+	make3d_btn.text = "Generate from image…"
+	make3d_btn.focus_mode = Control.FOCUS_NONE
+	make3d_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	make3d_btn.pressed.connect(_open_make3d_dialog)
+	make3d.add_child(make3d_btn)
+	_controls.append(make3d_btn)
+
 	_file_dialog = _make_image_dialog("Choose an image for the wall")
 	_file_dialog.file_selected.connect(_on_photo_chosen)
 	layer.add_child(_file_dialog)
@@ -680,6 +717,10 @@ func _build_ui() -> void:
 	_plan_dialog = _make_image_dialog("Choose a top-down floor-plan image")
 	_plan_dialog.file_selected.connect(_on_plan_chosen)
 	layer.add_child(_plan_dialog)
+
+	_make3d_dialog = _make_image_dialog("Choose an image to turn into a 3D model")
+	_make3d_dialog.file_selected.connect(_on_make3d_chosen)
+	layer.add_child(_make3d_dialog)
 
 	_input.grab_focus()
 
@@ -925,6 +966,48 @@ func _photo_material(col: Color) -> StandardMaterial3D:
 	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	m.cull_mode = BaseMaterial3D.CULL_DISABLED
 	return m
+
+
+# --- Image → 3D -----------------------------------------------------------
+
+func _open_make3d_dialog() -> void:
+	if _make3d_dialog != null:
+		_make3d_dialog.popup_centered(Vector2i(840, 560))
+
+
+## Send the chosen image to the TripoSR service. The returned .glb is placed through
+## the same async path as a custom model, scaled to fit the picked base type.
+func _on_make3d_chosen(path: String) -> void:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		_set_feedback("Couldn't read that image: %s" % path.get_file(), "error")
+		return
+	var bytes := f.get_buffer(f.get_length())
+	f.close()
+	if bytes.is_empty():
+		_set_feedback("That image is empty: %s" % path.get_file(), "error")
+		return
+
+	var item: String = FurnitureLibrary.ITEMS[_make3d_fit_btn.selected] if _make3d_fit_btn.selected >= 0 else "table"
+	var id := _next_req
+	_next_req += 1
+	# Reuse the custom-model placement pipeline: stash params, place in _on_model_loaded.
+	_pending_models[id] = {"a": {"op": "add", "item": item, "wall": "north", "slot": "center", "room": null}, "verb": "Generated"}
+	_set_feedback("Generating a 3D model from \"%s\" (fit as %s)… this can take a while on a laptop GPU." % [path.get_file(), item], "think")
+	_image3d.request(id, bytes)
+
+
+func _on_image3d_result(result: Dictionary) -> void:
+	var id: int = result.get("id", -1)
+	if not _pending_models.has(id):
+		return
+	if not result.get("ok", false):
+		_pending_models.erase(id)
+		_set_feedback("Image → 3D failed: %s  (is the TripoSR service running? see tools/image3d)" % str(result.get("error", "error")), "error")
+		return
+	# Hand the .glb bytes to the loader; _on_model_loaded then places it.
+	var a: Dictionary = _pending_models[id]["a"]
+	_model_loader.load_from_buffer(id, result["bytes"], a.get("item", "table"), a.get("scale", null))
 
 
 # --- Floor plan -----------------------------------------------------------
