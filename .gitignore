@@ -10,3 +10,6 @@ config/secrets.cfg
 # OS / editor noise
 .DS_Store
 *~
+
+# Local archives / backups
+*.zip

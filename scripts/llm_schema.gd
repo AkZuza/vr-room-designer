@@ -14,6 +14,14 @@ extends RefCounted
 ##   label     : a display name for a specific/custom object (null = use item)
 ##   model     : URL or path to a .glb/.gltf to load instead of the box primitive
 
+const CommandParser := preload("res://scripts/command_parser.gd")
+
+const ITEMS := ["sofa", "chair", "table", "bed", "lamp", "shelf"]
+const WALLS := ["north", "south", "east", "west", "center"]
+const SLOTS := ["left", "center", "right"]
+const OPS := ["add", "move", "remove"]
+const COORD_LIMIT := 1.9   # keep exact x/z inside the 4 m room
+
 const SCHEMA := {
 	"type": "object",
 	"properties": {
@@ -56,7 +64,14 @@ Per action:
 - label: a short name when the user names a specific object (e.g. "reading lamp", "potted plant"); otherwise null.
 - model: a URL (ending .glb or .gltf) or a local file path when the user provides one to download or load; otherwise null.
 
-Rules: emit one action per thing the user asks to place, move, or remove — and nothing for things they only mention. For an add with no wall named, use north. If the user refers to something already in the room ("it", "the sofa"), match it by item or label. Output strictly the JSON object."""
+Rules:
+- Emit exactly one action per thing the user asks to place, move, or remove — and NOTHING for things they only mention or already have. "add a lamp" = 1 action; "add a lamp and a chair" = 2.
+- op is "add" unless the user clearly asks to reposition/rotate something already in the room (move) or take it away (remove).
+- For an add with no wall named, use north, slot center.
+- Match the user's direction exactly: back=north, front=south, right=east, left=west. "corner" = north + left.
+- If the user refers to something already in the room ("it", "the sofa", "that chair"), use op "move" or "remove" and match it by item or label.
+- Leave x, z, rotation_deg, scale, label, and model as null unless the user is explicit. Do not invent coordinates.
+Output strictly the JSON object, nothing else."""
 
 ## Few-shot examples steer small local models (llama3.2) toward the exact shape.
 ## Each pair is a user line and the assistant JSON it should have produced.
@@ -86,7 +101,136 @@ const EXAMPLES := [
 			{"op": "add", "item": "table", "wall": "center", "slot": "center", "x": 1.2, "z": -0.5, "rotation_deg": 45.0, "scale": null, "label": null, "model": null},
 		]},
 	},
+	{
+		"user": "remove the lamp",
+		"assistant": {"actions": [
+			{"op": "remove", "item": "lamp", "wall": "north", "slot": "center", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": null, "model": null},
+		]},
+	},
+	{
+		"user": "move it to the right",
+		"assistant": {"actions": [
+			{"op": "move", "item": "sofa", "wall": "north", "slot": "right", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": null, "model": null},
+		]},
+	},
+	{
+		"user": "put a tiny stool in the middle of the room and a desk against the left wall",
+		"assistant": {"actions": [
+			{"op": "add", "item": "chair", "wall": "center", "slot": "center", "x": null, "z": null, "rotation_deg": null, "scale": 0.4, "label": null, "model": null},
+			{"op": "add", "item": "table", "wall": "west", "slot": "center", "x": null, "z": null, "rotation_deg": null, "scale": null, "label": null, "model": null},
+		]},
+	},
+	{
+		"user": "I love this room",
+		"assistant": {"actions": []},
+	},
 ]
+
+
+# --- Output normalisation -------------------------------------------------
+
+## Clean and ground the raw actions a model returned. Small local models emit
+## schema-valid JSON but with wrong VALUES — out-of-range coords, string numbers,
+## a misread direction. This repairs each action to safe values and, for a single
+## action, overrides fields the user stated explicitly in their own words (which a
+## tiny model often gets wrong). Returns the cleaned Array.
+static func normalize_actions(raw: Array, text: String) -> Array:
+	var out: Array = []
+	for r in raw:
+		if typeof(r) == TYPE_DICTIONARY:
+			out.append(_clean_action(r))
+	# Grounding is only safe for a single action: with several, we can't tell which
+	# the user's "east" or "big" referred to, so we trust the model's split.
+	if out.size() == 1:
+		_ground(out[0], text)
+	return out
+
+
+static func _clean_action(r: Dictionary) -> Dictionary:
+	var op := str(r.get("op", "add")).strip_edges().to_lower()
+	if not OPS.has(op):
+		op = "add"
+	var wall := str(r.get("wall", "north")).strip_edges().to_lower()
+	if not WALLS.has(wall):
+		wall = "north"
+	var slot := str(r.get("slot", "center")).strip_edges().to_lower()
+	if not SLOTS.has(slot):
+		slot = "center"
+
+	# item must be one of the six; map a synonym or fall back to table.
+	var item := str(r.get("item", "")).strip_edges().to_lower()
+	if not ITEMS.has(item):
+		item = str(CommandParser.ITEM_WORDS.get(item, "table"))
+
+	var x = _coord_or_null(r.get("x", null))
+	var z = _coord_or_null(r.get("z", null))
+	# Exact placement needs BOTH coordinates; one alone is meaningless.
+	if x == null or z == null:
+		x = null
+		z = null
+
+	return {
+		"op": op,
+		"item": item,
+		"wall": wall,
+		"slot": slot,
+		"x": x,
+		"z": z,
+		"rotation_deg": _num_or_null(r.get("rotation_deg", null)),
+		"scale": _scale_or_null(r.get("scale", null)),
+		"label": _str_or_null(r.get("label", null)),
+		"model": _str_or_null(r.get("model", null)),
+	}
+
+
+## Override the cleaned action with any signal the user stated unambiguously. A
+## non-null signal is always a better source of truth than a 3B model's guess.
+static func _ground(a: Dictionary, text: String) -> void:
+	var sig := CommandParser.detect_signals(text)
+	if sig["op"] != null and sig["op"] != "":
+		a["op"] = sig["op"]
+	if sig["item"] != null and sig["item"] != "":
+		a["item"] = sig["item"]
+	if sig["wall"] != null and sig["wall"] != "":
+		a["wall"] = sig["wall"]
+	if sig["slot"] != null and sig["slot"] != "":
+		a["slot"] = sig["slot"]
+	if sig["scale"] != null:
+		a["scale"] = sig["scale"]
+	if sig["rotation_deg"] != null:
+		a["rotation_deg"] = sig["rotation_deg"]
+	if sig["x"] != null and sig["z"] != null:
+		a["x"] = sig["x"]
+		a["z"] = sig["z"]
+		a["wall"] = "center"
+	if sig["model"] != null and sig["model"] != "":
+		a["model"] = sig["model"]
+
+
+static func _num_or_null(v) -> Variant:
+	if typeof(v) == TYPE_FLOAT or typeof(v) == TYPE_INT:
+		return float(v)
+	if typeof(v) == TYPE_STRING and (v as String).strip_edges().is_valid_float():
+		return (v as String).strip_edges().to_float()
+	return null
+
+
+static func _coord_or_null(v) -> Variant:
+	var n = _num_or_null(v)
+	return clampf(float(n), -COORD_LIMIT, COORD_LIMIT) if n != null else null
+
+
+static func _scale_or_null(v) -> Variant:
+	var n = _num_or_null(v)
+	if n == null or float(n) <= 0.0:
+		return null
+	return clampf(float(n), 0.2, 5.0)
+
+
+static func _str_or_null(v) -> Variant:
+	if typeof(v) == TYPE_STRING and (v as String).strip_edges() != "":
+		return (v as String).strip_edges()
+	return null
 
 
 ## Combine the live room description with the user's request into one user turn,

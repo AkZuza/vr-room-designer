@@ -20,6 +20,7 @@ var enabled := false
 
 var _http: HTTPRequest
 var _busy := false
+var _last_text := ""   # kept so the result can be grounded against the user's words
 
 
 func _ready() -> void:
@@ -41,6 +42,7 @@ func request_actions(text: String, context: String = "") -> void:
 		completed.emit({"ok": false, "actions": [], "error": "busy_or_disabled"})
 		return
 	_busy = true
+	_last_text = text
 
 	# System prompt, then a few worked examples, then the live request. The
 	# examples are what make a small model like llama3.2 reliably emit the exact
@@ -59,6 +61,9 @@ func request_actions(text: String, context: String = "") -> void:
 		"options": {
 			"temperature": 0.0,
 			"top_p": 0.9,
+			"seed": 42,           # deterministic: the same command maps the same way
+			"num_ctx": 4096,      # fit the system prompt + all few-shot examples (a
+			                      # smaller window would truncate them and hurt accuracy)
 			"num_predict": 512,   # cap output; our JSON is small
 		},
 		"messages": messages,
@@ -105,4 +110,4 @@ func _on_request_completed(result: int, code: int, _headers: PackedStringArray, 
 		completed.emit({"ok": false, "actions": [], "error": "no_actions"})
 		return
 
-	completed.emit({"ok": true, "actions": parsed["actions"], "error": ""})
+	completed.emit({"ok": true, "actions": LlmSchema.normalize_actions(parsed["actions"], _last_text), "error": ""})

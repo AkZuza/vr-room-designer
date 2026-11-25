@@ -34,6 +34,11 @@ const ROTATE_FINE := 1.0
 const ROTATE_COARSE := 15.0
 const SCALE_STEP := 1.05
 
+# Wall photos (uploaded images hung on a wall).
+const PHOTO_MAX := 1.4           # longest edge of an uploaded photo, in metres
+const PHOTO_Y := 1.3             # height of the photo's centre
+const PHOTO_GAP := 0.03          # clearance from the wall surface
+
 var _feed: CameraFeed
 var _cam_tex: CameraTexture
 var _camera: Camera3D
@@ -42,6 +47,10 @@ var _backdrop_mat: StandardMaterial3D
 var _status: Label
 var _feedback: Label
 var _input: LineEdit
+var _send_btn: Button
+var _photo_wall_btn: OptionButton
+var _file_dialog: FileDialog
+var _controls: Array[Control] = []   # inputs disabled while the LLM is thinking
 var _active := false
 
 # LLM path (step 4): Claude API or a local Ollama model, chosen in secrets.cfg.
@@ -227,7 +236,8 @@ func _on_command(text: String) -> void:
 	# offline keyword parser handles it. Both produce the same action shape.
 	if _llm != null and _llm.enabled:
 		_pending_text = text
-		_set_feedback("Thinking…")
+		_set_busy(true)
+		_set_feedback("Thinking…", "think")
 		_llm.request_actions(text, _scene_context())
 	else:
 		_run_offline(text, "(offline) ")
@@ -246,6 +256,9 @@ func _scene_context() -> String:
 
 
 func _on_llm_result(result: Dictionary) -> void:
+	_set_busy(false)
+	if _input != null:
+		_input.grab_focus()
 	if result.get("ok", false) and (result.get("actions", []) as Array).size() > 0:
 		_apply_action_list(result["actions"], "")
 	else:
@@ -449,15 +462,19 @@ func _build_ui() -> void:
 	var layer := CanvasLayer.new()
 	add_child(layer)
 
+	# Top-left status readout on a dark translucent card so it stays readable over
+	# any webcam feed.
 	var tpanel := PanelContainer.new()
 	tpanel.set_anchors_preset(Control.PRESET_TOP_LEFT)
 	tpanel.position = Vector2(16, 16)
-	tpanel.modulate = Color(1, 1, 1, 0.9)
+	tpanel.add_theme_stylebox_override("panel", _card_style())
 	layer.add_child(tpanel)
+	var tmargin := _padded(10, 8)
+	tpanel.add_child(tmargin)
 	_status = Label.new()
 	_status.text = "Starting camera..."
 	_style_label(_status)
-	tpanel.add_child(_status)
+	tmargin.add_child(_status)
 
 	# Bottom bar: explicitly sized and anchored to the bottom edge. (A container
 	# anchored BOTTOM_WIDE has zero height, which collapses its children.)
@@ -468,50 +485,232 @@ func _build_ui() -> void:
 	bar.anchor_bottom = 1.0
 	bar.offset_left = 16
 	bar.offset_right = -16
-	bar.offset_top = -92
+	bar.offset_top = -176
 	bar.offset_bottom = -16
 	bar.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	bar.add_theme_stylebox_override("panel", _card_style())
 	layer.add_child(bar)
 
-	var margin := MarginContainer.new()
-	margin.add_theme_constant_override("margin_left", 10)
-	margin.add_theme_constant_override("margin_right", 10)
-	margin.add_theme_constant_override("margin_top", 8)
-	margin.add_theme_constant_override("margin_bottom", 8)
+	var margin := _padded(12, 10)
 	bar.add_child(margin)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 6)
+	vb.add_theme_constant_override("separation", 8)
 	margin.add_child(vb)
 
 	_feedback = Label.new()
-	_feedback.text = "Try: \"put a chair by the east wall\"  ·  \"add a plant from https://…/plant.glb in the corner\"  ·  click an item to fine-tune it"
+	_feedback.text = "Type a request below, or tap a piece to drop it in.  ·  Click an item in the room to fine-tune it."
 	_feedback.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_style_label(_feedback)
 	vb.add_child(_feedback)
 
+	# Row 1 — quick-add buttons for the six built-in items (instant, no LLM).
+	var quick := HBoxContainer.new()
+	quick.add_theme_constant_override("separation", 6)
+	vb.add_child(quick)
+	var add_lbl := Label.new()
+	add_lbl.text = "Add:"
+	_style_label(add_lbl)
+	quick.add_child(add_lbl)
+	for item in FurnitureLibrary.ITEMS:
+		var b := Button.new()
+		b.text = item.capitalize()
+		b.focus_mode = Control.FOCUS_NONE
+		b.pressed.connect(_quick_add.bind(item))
+		quick.add_child(b)
+		_controls.append(b)
+
+	# Row 2 — free-text command + Send.
+	var cmd := HBoxContainer.new()
+	cmd.add_theme_constant_override("separation", 6)
+	vb.add_child(cmd)
 	_input = LineEdit.new()
-	_input.placeholder_text = "Describe what you want, then press Enter..."
-	_input.custom_minimum_size = Vector2(0, 36)
+	_input.placeholder_text = "Describe what you want (e.g. \"a big bookshelf on the east wall\"), then press Enter..."
+	_input.custom_minimum_size = Vector2(0, 38)
+	_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_input.text_submitted.connect(_on_command)
-	vb.add_child(_input)
+	cmd.add_child(_input)
+	_controls.append(_input)
+	_send_btn = Button.new()
+	_send_btn.text = "Send"
+	_send_btn.focus_mode = Control.FOCUS_NONE
+	_send_btn.pressed.connect(func(): _on_command(_input.text))
+	cmd.add_child(_send_btn)
+	_controls.append(_send_btn)
+
+	# Row 3 — upload an image and hang it on a chosen wall.
+	var photo := HBoxContainer.new()
+	photo.add_theme_constant_override("separation", 6)
+	vb.add_child(photo)
+	var photo_lbl := Label.new()
+	photo_lbl.text = "Wall photo on"
+	_style_label(photo_lbl)
+	photo.add_child(photo_lbl)
+	_photo_wall_btn = OptionButton.new()
+	_photo_wall_btn.focus_mode = Control.FOCUS_NONE
+	_photo_wall_btn.add_item("Back wall")     # north
+	_photo_wall_btn.add_item("Left wall")      # west
+	_photo_wall_btn.add_item("Right wall")     # east
+	_photo_wall_btn.add_item("Front wall")     # south
+	photo.add_child(_photo_wall_btn)
+	_controls.append(_photo_wall_btn)
+	var photo_btn := Button.new()
+	photo_btn.text = "Upload image…"
+	photo_btn.focus_mode = Control.FOCUS_NONE
+	photo_btn.pressed.connect(_open_photo_dialog)
+	photo.add_child(photo_btn)
+	_controls.append(photo_btn)
+
+	_file_dialog = FileDialog.new()
+	_file_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+	_file_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_file_dialog.use_native_dialog = true
+	_file_dialog.title = "Choose an image for the wall"
+	_file_dialog.add_filter("*.png,*.jpg,*.jpeg,*.webp,*.bmp", "Images")
+	_file_dialog.file_selected.connect(_on_photo_chosen)
+	layer.add_child(_file_dialog)
+
 	_input.grab_focus()
+
+
+## A dark, slightly translucent rounded card used behind the overlay text so it
+## reads cleanly over any camera image.
+func _card_style() -> StyleBoxFlat:
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.07, 0.08, 0.11, 0.82)
+	sb.set_corner_radius_all(10)
+	sb.set_content_margin_all(0)
+	sb.border_color = Color(1, 1, 1, 0.12)
+	sb.set_border_width_all(1)
+	return sb
+
+
+func _padded(h: int, v: int) -> MarginContainer:
+	var m := MarginContainer.new()
+	m.add_theme_constant_override("margin_left", h)
+	m.add_theme_constant_override("margin_right", h)
+	m.add_theme_constant_override("margin_top", v)
+	m.add_theme_constant_override("margin_bottom", v)
+	return m
 
 
 func _style_label(l: Label) -> void:
 	l.add_theme_color_override("font_color", Color.WHITE)
-	l.add_theme_constant_override("outline_size", 4)
-	l.add_theme_color_override("font_outline_color", Color.BLACK)
+	l.add_theme_constant_override("outline_size", 3)
+	l.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.6))
 
 
-func _set_feedback(text: String) -> void:
-	if _feedback != null:
-		_feedback.text = text
+## kind: "info" (white), "ok" (green), "error" (amber), "think" (cyan).
+func _set_feedback(text: String, kind: String = "info") -> void:
+	if _feedback == null:
+		return
+	_feedback.text = text
+	var col := Color.WHITE
+	match kind:
+		"ok": col = Color(0.55, 0.95, 0.6)
+		"error": col = Color(1.0, 0.75, 0.35)
+		"think": col = Color(0.55, 0.85, 1.0)
+	_feedback.add_theme_color_override("font_color", col)
 
 
 func _set_status(text: String) -> void:
 	if _status != null:
 		_status.text = text
+
+
+## Disable the input controls while the LLM is working so a second command can't
+## race the first, and show the user something is happening.
+func _set_busy(busy: bool) -> void:
+	for c in _controls:
+		if not is_instance_valid(c):
+			continue
+		if c is LineEdit:
+			(c as LineEdit).editable = not busy
+		elif c is BaseButton:
+			(c as BaseButton).disabled = busy
+
+
+func _quick_add(item: String) -> void:
+	# Instant, deterministic placement — no round-trip to the model. Cycle the slot
+	# so repeated taps don't stack in one spot.
+	var slot: String = ["left", "center", "right"][_placed.size() % 3]
+	var msg := _add_item({"op": "add", "item": item, "wall": "north", "slot": slot}, "Placed")
+	_set_feedback(msg, "ok")
+
+
+# --- Wall photos ----------------------------------------------------------
+
+func _open_photo_dialog() -> void:
+	if _file_dialog != null:
+		_file_dialog.popup_centered(Vector2i(840, 560))
+
+
+func _on_photo_chosen(path: String) -> void:
+	# OptionButton order: Back, Left, Right, Front.
+	var walls := ["north", "west", "east", "south"]
+	var idx := _photo_wall_btn.selected
+	var wall: String = walls[idx] if idx >= 0 and idx < walls.size() else "north"
+	_add_wall_photo(path, wall)
+
+
+## Load an image file and hang it, framed, flat against the chosen wall facing into
+## the room. Registered like any item so it can be clicked and deleted.
+func _add_wall_photo(path: String, wall: String) -> void:
+	var img := Image.new()
+	if img.load(path) != OK:
+		_set_feedback("Couldn't read that image: %s" % path.get_file(), "error")
+		return
+	var tex := ImageTexture.create_from_image(img)
+	var aspect: float = float(img.get_width()) / maxf(1.0, float(img.get_height()))
+	var w: float = PHOTO_MAX
+	var h: float = PHOTO_MAX
+	if aspect >= 1.0:
+		h = PHOTO_MAX / aspect
+	else:
+		w = PHOTO_MAX * aspect
+
+	var n := Node3D.new()
+	n.name = "photo"
+	n.set_meta("photo", true)
+
+	# A dark frame just behind the picture (toward the wall).
+	var frame := MeshInstance3D.new()
+	var fq := QuadMesh.new()
+	fq.size = Vector2(w + 0.1, h + 0.1)
+	frame.mesh = fq
+	frame.position = Vector3(0, 0, -0.01)
+	frame.material_override = _photo_material(Color(0.08, 0.07, 0.06))
+	n.add_child(frame)
+
+	var pic := MeshInstance3D.new()
+	var q := QuadMesh.new()
+	q.size = Vector2(w, h)
+	pic.mesh = q
+	var pm := _photo_material(Color.WHITE)
+	pm.albedo_texture = tex
+	pic.material_override = pm
+	n.add_child(pic)
+
+	n.rotation_degrees = Vector3(0, _default_rot(wall), 0)
+	var half := ROOM_SIZE * 0.5
+	match wall:
+		"south": n.position = Vector3(0, PHOTO_Y, half - PHOTO_GAP)
+		"east": n.position = Vector3(half - PHOTO_GAP, PHOTO_Y, 0)
+		"west": n.position = Vector3(-half + PHOTO_GAP, PHOTO_Y, 0)
+		_: n.position = Vector3(0, PHOTO_Y, -half + PHOTO_GAP)
+	add_child(n)
+
+	var label := path.get_file()
+	_placed.append({"item": "photo", "label": label, "node": n, "wall": wall, "slot": "center", "photo": true})
+	_set_feedback("Hung \"%s\" on the %s wall.  ·  Click it, then Delete to remove." % [label, wall], "ok")
+
+
+func _photo_material(col: Color) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.albedo_color = col
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.cull_mode = BaseMaterial3D.CULL_DISABLED
+	return m
 
 
 # --- Camera feed ----------------------------------------------------------
@@ -606,6 +805,13 @@ func _unhandled_input(event: InputEvent) -> void:
 
 ## Handle a key while an item is selected. Returns true if it was consumed.
 func _handle_selected_key(event: InputEventKey) -> bool:
+	# Wall photos don't sit on the floor, so the nudge/scale keys would detach them.
+	# Allow only delete; let everything else (Esc, Space, R) fall through.
+	if _selected.has_meta("photo"):
+		if event.keycode == KEY_DELETE or event.keycode == KEY_BACKSPACE:
+			_delete_selected()
+			return true
+		return false
 	var shift := event.shift_pressed
 	var step := NUDGE_COARSE if shift else NUDGE_FINE
 	var rstep := ROTATE_COARSE if shift else ROTATE_FINE

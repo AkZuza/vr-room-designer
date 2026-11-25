@@ -17,6 +17,7 @@ Built with **Blender** (furniture assets) + **Godot 4.7** (engine) + the
 | 4 | Claude parser (structured JSON) + keyword fallback | ✅ done |
 | 5 | add / move / remove + full furniture set | ✅ done |
 | 6 | load real `.glb` models (URL or path) + precise placement | ✅ done |
+| 7 | upload an image → hang it as a wall photo + UI polish + grounded LLM | ✅ done |
 
 Step 3 already supports **add / move / remove** and all six built-in types
 (sofa, chair, table, bed, lamp, shelf) as Godot box primitives. Step 4 adds the
@@ -43,7 +44,12 @@ godot --path .
 You should see a translucent square room with a sofa against the back wall,
 composited over the live camera.
 
-Type a command in the bottom box and press **Enter**, e.g.:
+The bottom bar has three rows: a free-text command box, a row of **quick-add
+buttons** (one per item — instant, no LLM round-trip), and a **wall-photo
+uploader** (pick a wall, click *Upload image…*). While the LLM is thinking the
+inputs are disabled and the status line turns cyan.
+
+Type a command in the command box and press **Enter** (or click **Send**), e.g.:
 - `put a sofa on the back wall`
 - `add a chair by the east wall`
 - `move the sofa to the right`
@@ -83,6 +89,14 @@ the keyboard — the command box loses focus so the keys reach the scene:
 You can also place exactly from a command: `put a table at x 1.2 z -0.5 turned 45
 degrees`. Items now sit **flush against their wall** regardless of size (a bed no
 longer clips through the back wall), and nothing can be pushed outside the room.
+
+### Hanging a photo on a wall
+
+Pick a wall in the **Wall photo on** dropdown (back / left / right / front), click
+**Upload image…**, and choose a `.png` / `.jpg` / `.webp` / `.bmp` from disk. The
+image is loaded locally (never uploaded anywhere), aspect-corrected, framed, and
+hung flat against that wall facing into the room. Click it and press **Delete** to
+take it down. Only the pixels are read — no file is executed.
 
 ### Other controls
 - **Left-drag** — orbit the camera
@@ -209,3 +223,24 @@ URL or path to load instead of the box primitive. The schema, system prompt and
 few-shot examples live once in `scripts/llm_schema.gd`, shared by both LLM
 clients so they can't drift. Each command also carries a short description of
 what's already in the room, so the model can resolve "move it" or "the chair".
+
+### Accuracy: normalisation + grounding
+
+A small local model (llama3.2, 3B) returns schema-valid JSON but often with the
+wrong *values* — a misread direction, a string where a number belongs, an
+out-of-range coordinate. `LlmSchema.normalize_actions()` runs on every LLM reply
+(both backends) and:
+
+1. **Repairs each action** — coerces types, clamps `x`/`z` into the room, drops a
+   lone coordinate, validates every enum (bad values fall back to safe defaults),
+   and maps item synonyms (`couch → sofa`).
+2. **Grounds single-action commands against the user's own words** — when the text
+   states something unambiguously (an explicit wall, a size word, an angle, exact
+   coordinates, or "remove"/"delete"), that fact overrides the model, since a
+   literal instruction beats a 3B model's guess. `CommandParser.detect_signals()`
+   extracts those high-confidence signals. Grounding is skipped when there are
+   several actions (a single "east" can't be attributed to each).
+
+To keep the few-shot context from being truncated the Ollama request sets
+`num_ctx` 4096 and a fixed `seed`, so the same sentence maps the same way. The
+offline keyword parser also now understands explicit `x`/`z` coordinates.

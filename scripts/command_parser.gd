@@ -32,19 +32,55 @@ static func parse(text: String) -> Dictionary:
 		else:
 			return {"actions": [], "note": "I couldn't spot a furniture item. Try: sofa, chair, table, bed, lamp or shelf."}
 
+	var coords := _detect_coords(t)
 	var action := {
 		"op": _detect_op(t),
 		"item": item,
-		"wall": _detect_wall(t),
+		"wall": _detect_wall(t) if coords["x"] == null else "center",
 		"slot": _detect_slot(t),
-		"x": null,
-		"z": null,
+		"x": coords["x"],
+		"z": coords["z"],
 		"rotation_deg": _detect_rotation(t),
 		"scale": _detect_scale(t),
 		"label": _detect_label(t, model),
 		"model": model,
 	}
 	return {"actions": [action], "note": ""}
+
+
+## High-confidence signals a human can read straight from the text, used to ground
+## (correct) a small LLM's output. Every field is null/"" unless the user stated it
+## unambiguously, so overriding the model with a non-null value is always a win.
+## Returns { op, item, wall, slot, x, z, rotation_deg, scale, model }.
+static func detect_signals(original: String) -> Dictionary:
+	var t := original.strip_edges().to_lower()
+	var model := _detect_model(original)
+	var coords := _detect_coords(t)
+	return {
+		"op": _detect_op_opt(t),
+		"item": _detect_item(t),
+		"wall": _detect_wall_opt(t),
+		"slot": _detect_slot_opt(t),
+		"x": coords["x"],
+		"z": coords["z"],
+		"rotation_deg": _detect_rotation(t),
+		"scale": _detect_scale(t),
+		"model": model,
+	}
+
+
+## Parse explicit floor coordinates: "x 1.2 z -0.5", "x=1.2, z=-0.5", "at 1,-0.5".
+static func _detect_coords(t: String) -> Dictionary:
+	var out := {"x": null, "z": null}
+	var rx := RegEx.new()
+	rx.compile("\\bx\\s*=?\\s*(-?\\d+(?:\\.\\d+)?)")
+	var mx := rx.search(t)
+	rx.compile("\\bz\\s*=?\\s*(-?\\d+(?:\\.\\d+)?)")
+	var mz := rx.search(t)
+	if mx != null and mz != null:
+		out["x"] = clampf(float(mx.get_string(1)), -1.9, 1.9)
+		out["z"] = clampf(float(mz.get_string(1)), -1.9, 1.9)
+	return out
 
 
 static func _detect_model(original: String) -> String:
@@ -100,6 +136,20 @@ static func _detect_op(t: String) -> String:
 	return "add"
 
 
+## Conservative op for grounding: only verbs that unambiguously mean a given op,
+## leaving "" for everything else (so the LLM's own choice stands). "rotate/turn/
+## face/spin" are NOT here — they can mean "add, rotated", which only the LLM can
+## tell apart from "rotate the existing one".
+static func _detect_op_opt(t: String) -> String:
+	for w in ["remove", "delete", "take away", "get rid of"]:
+		if t.contains(w):
+			return "remove"
+	for w in ["move", "reposition", "relocate"]:
+		if t.contains(w):
+			return "move"
+	return ""
+
+
 static func _detect_item(t: String) -> String:
 	# Longest keys first so "coffee table" beats "table".
 	var keys := ITEM_WORDS.keys()
@@ -111,27 +161,42 @@ static func _detect_item(t: String) -> String:
 
 
 static func _detect_wall(t: String) -> String:
+	# Default: against the back wall, where furniture usually goes.
+	var w := _detect_wall_opt(t)
+	return w if w != "" else "north"
+
+
+## Wall only when the user names a direction; "" otherwise (so grounding leaves
+## the LLM's choice alone when the text is vague).
+static func _detect_wall_opt(t: String) -> String:
 	# Explicit "left/right wall" map to west/east before bare left/right (a slot).
 	if t.contains("left wall") or t.contains("west"):
 		return "west"
 	if t.contains("right wall") or t.contains("east"):
 		return "east"
-	if t.contains("back") or t.contains("north"):
+	if t.contains("back wall") or t.contains("north"):
 		return "north"
-	if t.contains("front") or t.contains("south"):
+	if t.contains("front wall") or t.contains("south"):
 		return "south"
 	if t.contains("middle of the room") or t.contains("center of the room") \
 			or t.contains("centre of the room") or t.contains("middle of the") \
 			or t.contains("in the middle") or t.contains("in the center") \
 			or t.contains("in the centre"):
 		return "center"
-	if t.contains("corner"):
+	if t.contains("corner") or t.contains("back"):
 		return "north"
-	# Default: against the back wall, where furniture usually goes.
-	return "north"
+	if t.contains("front"):
+		return "south"
+	return ""
 
 
 static func _detect_slot(t: String) -> String:
+	var s := _detect_slot_opt(t)
+	return s if s != "" else "center"
+
+
+## Slot only when the user names one; "" otherwise.
+static func _detect_slot_opt(t: String) -> String:
 	if t.contains("corner"):
 		return "left"
 	# Ignore "left wall"/"right wall" so they don't also read as a slot.
@@ -142,4 +207,4 @@ static func _detect_slot(t: String) -> String:
 		return "right"
 	if s.contains("middle") or s.contains("center") or s.contains("centre"):
 		return "center"
-	return "center"
+	return ""

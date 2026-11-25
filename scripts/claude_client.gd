@@ -26,6 +26,7 @@ var enabled := false
 
 var _http: HTTPRequest
 var _busy := false
+var _last_text := ""   # kept so the result can be grounded against the user's words
 
 
 func _ready() -> void:
@@ -47,6 +48,7 @@ func request_actions(text: String, context: String = "") -> void:
 		completed.emit({"ok": false, "actions": [], "error": "busy_or_disabled"})
 		return
 	_busy = true
+	_last_text = text
 
 	var body := {
 		"model": model,
@@ -107,4 +109,4 @@ func _on_request_completed(result: int, code: int, _headers: PackedStringArray, 
 		completed.emit({"ok": false, "actions": [], "error": "no_actions"})
 		return
 
-	completed.emit({"ok": true, "actions": parsed["actions"], "error": ""})
+	completed.emit({"ok": true, "actions": LlmSchema.normalize_actions(parsed["actions"], _last_text), "error": ""})
