@@ -21,7 +21,7 @@ const MAX_GRID := 128          # longest edge of the analysis grid
 const WORLD_SPAN := 8.0        # metres across the longer side of the plan
 const WALL_LUMA := 0.5         # luminance below this = a wall / line pixel
 const MIN_ROOM_FRAC := 0.004   # discard open regions smaller than this of the grid
-const WALL_HEIGHT := 0.6       # height to extrude walls when rendering
+const WALL_HEIGHT := 2.4       # height to extrude walls when rendering
 
 const WALL := -1
 const OUTSIDE := -2

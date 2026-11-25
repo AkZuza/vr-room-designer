@@ -755,13 +755,29 @@ func _add_wall_photo(path: String, wall: String) -> void:
 	pic.material_override = pm
 	n.add_child(pic)
 
+	# Seat the photo on the inner face of the outer wall. With a floor plan loaded
+	# that's the plan's footprint (walls one analysis-cell thick); otherwise it's the
+	# default square room (walls 0.04 m thick). Keep the photo's whole height below
+	# the wall it hangs on.
+	var halfx := ROOM_SIZE * 0.5
+	var halfz := ROOM_SIZE * 0.5
+	var inset_x := 0.02 + PHOTO_GAP          # default wall half-thickness + clearance
+	var inset_z := inset_x
+	var wall_top := WALL_HEIGHT
+	if not _plan.is_empty():
+		halfx = float(_plan["world_w"]) * 0.5
+		halfz = float(_plan["world_h"]) * 0.5
+		inset_x = float(_plan["mpp"]) + PHOTO_GAP
+		inset_z = inset_x
+		wall_top = FloorPlan.WALL_HEIGHT
+	var y := clampf(PHOTO_Y, h * 0.5 + 0.1, maxf(h * 0.5 + 0.1, wall_top - h * 0.5 - 0.05))
+
 	n.rotation_degrees = Vector3(0, _default_rot(wall), 0)
-	var half := ROOM_SIZE * 0.5
 	match wall:
-		"south": n.position = Vector3(0, PHOTO_Y, half - PHOTO_GAP)
-		"east": n.position = Vector3(half - PHOTO_GAP, PHOTO_Y, 0)
-		"west": n.position = Vector3(-half + PHOTO_GAP, PHOTO_Y, 0)
-		_: n.position = Vector3(0, PHOTO_Y, -half + PHOTO_GAP)
+		"south": n.position = Vector3(0, y, halfz - inset_z)
+		"east": n.position = Vector3(halfx - inset_x, y, 0)
+		"west": n.position = Vector3(-halfx + inset_x, y, 0)
+		_: n.position = Vector3(0, y, -halfz + inset_z)
 	add_child(n)
 
 	var label := path.get_file()
@@ -905,7 +921,7 @@ func _build_plan_walls(plan: Dictionary) -> MeshInstance3D:
 	var mi := MeshInstance3D.new()
 	mi.mesh = st.commit()
 	var m := StandardMaterial3D.new()
-	m.albedo_color = Color(0.62, 0.82, 1.0, 0.5)
+	m.albedo_color = Color(0.62, 0.82, 1.0, 0.38)   # see-through so the taller walls don't hide the rooms
 	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	m.cull_mode = BaseMaterial3D.CULL_DISABLED
 	mi.material_override = m
