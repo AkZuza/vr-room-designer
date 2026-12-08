@@ -20,6 +20,8 @@ const FurnitureLibrary := preload("res://scripts/furniture_library.gd")
 
 # The model must answer with one of our fit types; `label` is free text (the real
 # name it sees, e.g. "wooden dining chair"), used only to name the placed object.
+# (Tried emitting `label` before `item` so the model would "describe then classify",
+# but with a model this small it measurably hurt accuracy — keep `item` first.)
 const SCHEMA := {
 	"type": "object",
 	"properties": {
@@ -132,8 +134,17 @@ func _on_request_completed(result: int, code: int, _headers: PackedStringArray, 
 		return
 
 	var item := _map_item(str(parsed.get("item", "")))
-	var label := str(parsed.get("label", "")).strip_edges()
+	var label := _tidy_label(str(parsed.get("label", "")))
 	completed.emit({"ok": true, "id": _id, "item": item, "label": label, "error": ""})
+
+
+## Keep the object name short and clean (the model occasionally returns a sentence).
+func _tidy_label(raw: String) -> String:
+	var s := raw.strip_edges().trim_prefix("a ").trim_prefix("an ").trim_prefix("the ")
+	var words := s.split(" ", false)
+	if words.size() > 5:
+		s = " ".join(words.slice(0, 5))
+	return s
 
 
 ## Normalise the model's answer to one of FurnitureLibrary.ITEMS, or "" if it can't

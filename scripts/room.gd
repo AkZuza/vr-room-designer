@@ -1037,9 +1037,24 @@ func _on_make3d_chosen(path: String) -> void:
 	# disabled or off, go straight to generation with the manually chosen type.
 	if _vision != null and _vision.enabled and _make3d_auto != null and _make3d_auto.button_pressed:
 		_set_feedback("Identifying the furniture in \"%s\" with the local vision model…" % path.get_file(), "think")
-		_vision.identify(id, bytes)
+		# Send the vision model a downscaled copy (faster + steadier on big photos);
+		# TripoSR still gets the full-resolution original stashed above.
+		_vision.identify(id, _downscaled_png(path, bytes))
 	else:
 		_start_image3d(id)
+
+
+## A PNG copy of the image with its longest side capped (for the vision model).
+## Falls back to the original bytes if the image can't be decoded.
+func _downscaled_png(path: String, original: PackedByteArray, max_side := 768) -> PackedByteArray:
+	var img := Image.new()
+	if img.load(path) != OK:
+		return original
+	var longest: int = max(img.get_width(), img.get_height())
+	if longest > max_side:
+		var s := float(max_side) / float(longest)
+		img.resize(int(img.get_width() * s), int(img.get_height() * s), Image.INTERPOLATE_BILINEAR)
+	return img.save_png_to_buffer()
 
 
 ## Begin TripoSR generation for a request already stashed in _pending_models.
