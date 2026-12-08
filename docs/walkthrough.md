@@ -11,7 +11,9 @@ each step. Target length for the spoken demo: **3–4 minutes**.
 > webcam, and I design a virtual room over it just by *typing* what I want — the
 > furniture appears where I asked. I can also drop in a real 3D model, hang a
 > photo on a wall, and even upload a floor plan so the whole layout is rebuilt in
-> 3D with named rooms."
+> 3D with named rooms. I can even show it a *photo* of a piece of furniture — a
+> local AI works out what the thing is and builds a 3D model of it to place in the
+> room."
 
 It demonstrates three things the course cares about: **computer graphics**
 (procedural geometry, 3D rendering), **mixed reality** (camera backdrop + virtual
@@ -71,6 +73,20 @@ scene), and **human–AI interaction** (natural-language control).
 
 > "The sofa goes against room B's back wall, the lamp into room C's corner. The
 > model knows the rooms because I tell it the layout in the prompt."
+
+**[Photo → 3D model — the newest piece]** *(IMAGE → 3D row, keep **auto-detect** ticked, click **Generate from image…**, pick a furniture photo)*
+
+> "Last one, and my favourite. Instead of describing furniture, I hand it a single
+> *photo* of a real piece. First a local vision model *looks* at the picture and
+> tells me what it is — here it reads this as a 'wooden dining chair' and sets the
+> size to match. Then a second local model reconstructs an actual 3D mesh from that
+> one image, and it drops into the room like any other model — I click it to rotate
+> so its best side faces me."
+
+*(Presenter tip: the reconstruction runs on the CPU and takes a minute or two, so
+either pre-generate one model before the talk — it stays in the room — or narrate
+the instant recognition step while it works. The recognition is the novel part; the
+wait is just the mesh being built.)*
 
 **[Close]**
 
@@ -187,6 +203,27 @@ shifting it along that wall, clamped inside the room. The scene context tells th
 model where each room sits ("A=back-left, B=back-right…") so it can resolve "the
 room on the left".
 
+### 2.6 Photo → 3D model (`vision_client.gd` + `image3d_client.gd`)
+
+The newest step turns a single **photo of real furniture** into a placed 3D model,
+in two local stages:
+
+1. **Understand it (`vision_client.gd`).** The image is sent to a local **vision
+   model** (moondream, via Ollama) using the same **structured-outputs** trick as the
+   text parser: the reply is grammar-constrained to one of the six fit types plus a
+   free-form label. So even a tiny model can't return anything but a usable answer —
+   it picks the closest category (which sets the *fit-as* size) and names the object.
+   The photo is downscaled first (faster, steadier), and, as everywhere, a failure is
+   non-fatal: it just falls back to the manually chosen fit type.
+2. **Reconstruct it (`image3d_client.gd` + `tools/image3d/serve.py`).** The same image
+   is POSTed to a small **local TripoSR service** that infers a full 3D mesh from the
+   single view and returns a `.glb`. That `.glb` goes through the *exact* custom-model
+   path (`model_loader.gd`): normalised to origin-at-floor, auto-scaled to the fit-size
+   the vision step chose, placed, and made clickable.
+
+Both stages run on the machine — the image never leaves it — and both are optional
+add-ons: with neither service running, the rest of the app is unaffected.
+
 ---
 
 ## 3. Why these choices (design rationale)
@@ -222,6 +259,14 @@ room on the left".
 - **"What floor-plan images work?"** — Clean line drawings: dark walls, light
   background, a closed outer boundary, and solid dividers (a doorway gap merges two
   rooms). See the README's floor-plan section.
+- **"How does the photo become a 3D model?"** — Two local models: a vision model
+  (moondream) first identifies the furniture and its size class, then TripoSR
+  reconstructs a mesh from the single image. Single-view reconstruction *guesses* the
+  unseen back, so rotate the result so its good side faces the room. Best input is one
+  object, plain background, shot head-on.
+- **"Isn't that slow?"** — On a GPU it's seconds; on this laptop it runs on the CPU, so
+  a minute or two per model. Nothing about the *method* is slow — it's just CPU vs GPU.
+  For a live demo, pre-generate or talk over the instant recognition step.
 
 ---
 
@@ -237,3 +282,6 @@ room on the left".
 | `scripts/furniture_library.gd` | box-primitive furniture + fit sizes + AABB utils |
 | `scripts/model_loader.gd` | download/load and auto-scale `.glb`/`.gltf` models |
 | `scripts/floor_plan.gd` | top-down image → labelled rooms (offline analysis) |
+| `scripts/vision_client.gd` | identify furniture in a photo (local vision model via Ollama) |
+| `scripts/image3d_client.gd` | send a photo to the local TripoSR service, receive a `.glb` |
+| `tools/image3d/serve.py` | local single-image → 3D (`.glb`) HTTP service (TripoSR) |
