@@ -135,6 +135,21 @@ never leaves the machine. Pick what to *fit as* (so it lands at a believable siz
 click **Generate from image…**, choose a photo, and the resulting `.glb` is
 auto-scaled and dropped into the room (then clickable to nudge/rotate/resize).
 
+With **auto-detect** ticked (the default), a local **vision model** looks at the
+photo first and *understands what the furniture is* — it sets the fit type and names
+the object automatically, so you don't have to pick from the dropdown. It runs
+through [Ollama](https://ollama.com) with a small vision model; pull one once:
+
+```bash
+ollama pull moondream     # ~1.7B, light enough for a 4 GB GPU
+```
+
+The image is sent only to your local Ollama server. The answer is grammar-constrained
+to one of the fit types (so even a tiny model gives a usable result), and if Ollama or
+the model isn't reachable it silently falls back to whatever the dropdown shows — so
+generation never blocks. Configure it under `[vision]` in `config/secrets.cfg`
+(defaults to the `[ollama]` host + `moondream`).
+
 It needs the service running — a one-time setup, then `python serve.py`, just like
 `ollama serve`. See [`tools/image3d/setup.md`](tools/image3d/setup.md). Best results:
 one object, plain background, shot head-on (the unseen back is inferred from the one

@@ -91,6 +91,12 @@ var _image3d: Node = null
 var _make3d_fit_btn: OptionButton = null
 var _make3d_dialog: FileDialog = null
 
+# Local vision model (Ollama, e.g. moondream): identifies the furniture in the
+# chosen image so the IMAGE → 3D fit type + label are picked automatically before
+# TripoSR runs. Best-effort — on any failure we keep the manually selected type.
+var _vision: Node = null
+var _make3d_auto: CheckBox = null
+
 # Selection + keyboard fine-placement.
 var _selected: Node3D = null
 var _sel_box: MeshInstance3D = null
@@ -124,7 +130,11 @@ func _ready() -> void:
 	_image3d = preload("res://scripts/image3d_client.gd").new()
 	add_child(_image3d)
 	_image3d.completed.connect(_on_image3d_result)
+	_vision = preload("res://scripts/vision_client.gd").new()
+	add_child(_vision)
+	_vision.completed.connect(_on_vision_result)
 	_load_image3d()
+	_load_vision()
 	_load_llm()
 	# Start with one sofa so the room isn't empty; it goes through the same path a
 	# typed command would, so it lands in the registry and can be moved/removed.
@@ -138,6 +148,23 @@ func _load_image3d() -> void:
 	var cfg := ConfigFile.new()
 	if cfg.load("res://config/secrets.cfg") == OK:
 		_image3d.configure(str(cfg.get_value("image3d", "host", "http://localhost:8008")))
+
+
+func _load_vision() -> void:
+	# Optional [vision] section in secrets.cfg. Defaults to the local Ollama server
+	# (reusing the [ollama] host when set) with moondream, auto-detect on — so it
+	# works out of the box for anyone who has Ollama running with a vision model.
+	var cfg := ConfigFile.new()
+	var ollama_host := "http://localhost:11434"
+	var host := ollama_host
+	var model := "moondream"
+	var on := true
+	if cfg.load("res://config/secrets.cfg") == OK:
+		ollama_host = str(cfg.get_value("ollama", "host", ollama_host))
+		host = str(cfg.get_value("vision", "host", ollama_host))
+		model = str(cfg.get_value("vision", "model", model))
+		on = bool(cfg.get_value("vision", "enabled", true))
+	_vision.configure(host, model, on)
 
 
 func _load_llm() -> void:
@@ -702,6 +729,14 @@ func _build_ui() -> void:
 		_make3d_fit_btn.add_item(item.capitalize())
 	make3d.add_child(_make3d_fit_btn)
 	_controls.append(_make3d_fit_btn)
+	_make3d_auto = CheckBox.new()
+	_make3d_auto.text = "auto-detect"
+	_make3d_auto.button_pressed = true
+	_make3d_auto.focus_mode = Control.FOCUS_NONE
+	_make3d_auto.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_make3d_auto.tooltip_text = "Let the local vision model identify the furniture and set the fit type."
+	make3d.add_child(_make3d_auto)
+	_controls.append(_make3d_auto)
 	var make3d_btn := Button.new()
 	make3d_btn.text = "Generate from image…"
 	make3d_btn.focus_mode = Control.FOCUS_NONE
@@ -991,10 +1026,55 @@ func _on_make3d_chosen(path: String) -> void:
 	var item: String = FurnitureLibrary.ITEMS[_make3d_fit_btn.selected] if _make3d_fit_btn.selected >= 0 else "table"
 	var id := _next_req
 	_next_req += 1
-	# Reuse the custom-model placement pipeline: stash params, place in _on_model_loaded.
-	_pending_models[id] = {"a": {"op": "add", "item": item, "wall": "north", "slot": "center", "room": null}, "verb": "Generated"}
-	_set_feedback("Generating a 3D model from \"%s\" (fit as %s)… this can take a while on a laptop GPU." % [path.get_file(), item], "think")
-	_image3d.request(id, bytes)
+	# Reuse the custom-model placement pipeline: stash params (plus the image bytes,
+	# so we can run vision first and only then hand them to TripoSR).
+	_pending_models[id] = {
+		"a": {"op": "add", "item": item, "wall": "north", "slot": "center", "room": null},
+		"verb": "Generated", "bytes": bytes, "file": path.get_file(),
+	}
+	# Auto-detect: let the local vision model identify the furniture first; it sets
+	# the fit type + label, then _on_vision_result kicks off TripoSR. If vision is
+	# disabled or off, go straight to generation with the manually chosen type.
+	if _vision != null and _vision.enabled and _make3d_auto != null and _make3d_auto.button_pressed:
+		_set_feedback("Identifying the furniture in \"%s\" with the local vision model…" % path.get_file(), "think")
+		_vision.identify(id, bytes)
+	else:
+		_start_image3d(id)
+
+
+## Begin TripoSR generation for a request already stashed in _pending_models.
+func _start_image3d(id: int) -> void:
+	if not _pending_models.has(id):
+		return
+	var job: Dictionary = _pending_models[id]
+	var a: Dictionary = job["a"]
+	var item: String = str(a.get("item", "table"))
+	var fname: String = str(job.get("file", "image"))
+	_set_feedback("Generating a 3D model from \"%s\" (fit as %s)… this can take a while on a laptop GPU." % [fname, item], "think")
+	_image3d.request(id, job.get("bytes", PackedByteArray()))
+
+
+## The vision model answered (or failed): adopt its fit type + label when usable,
+## then start TripoSR either way so a missed identification never blocks generation.
+func _on_vision_result(result: Dictionary) -> void:
+	var id: int = result.get("id", -1)
+	if not _pending_models.has(id):
+		return
+	var a: Dictionary = _pending_models[id]["a"]
+	if result.get("ok", false) and str(result.get("item", "")) != "":
+		var item: String = str(result["item"])
+		var label: String = str(result.get("label", ""))
+		a["item"] = item
+		if label != "":
+			a["label"] = label
+		var idx := FurnitureLibrary.ITEMS.find(item)
+		if idx >= 0 and _make3d_fit_btn != null:
+			_make3d_fit_btn.selected = idx   # show what it picked
+		var shown: String = label if label != "" else item
+		_set_feedback("Identified as \"%s\" (fit as %s). Generating the 3D model…" % [shown, item], "think")
+	else:
+		_set_feedback("Couldn't identify it automatically (%s) — using the chosen fit type." % str(result.get("error", "no match")), "think")
+	_start_image3d(id)
 
 
 func _on_image3d_result(result: Dictionary) -> void:
