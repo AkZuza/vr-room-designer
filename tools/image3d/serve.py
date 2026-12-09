@@ -14,6 +14,7 @@ resolution and an automatic CPU fallback. Tune with environment variables:
     CHUNK_SIZE=8192        # renderer chunk; lower if you hit CUDA out-of-memory
     FOREGROUND_RATIO=0.85  # how much of the frame the object fills after bg removal
     NO_REMOVE_BG=1         # skip background removal (input is already cut out)
+    NO_STRAIGHTEN=1        # skip the auto-upright/axis-align pass (keep raw camera tilt)
 
 Run it from inside a checkout of TripoSR (so the `tsr` package is importable):
 see setup.md in this folder.
@@ -27,6 +28,7 @@ import socketserver
 
 import numpy as np
 import torch
+import trimesh
 from PIL import Image
 import rembg
 
@@ -40,6 +42,7 @@ MC_RESOLUTION = int(os.environ.get("MC_RESOLUTION", "128"))
 CHUNK_SIZE = int(os.environ.get("CHUNK_SIZE", "8192"))
 FOREGROUND_RATIO = float(os.environ.get("FOREGROUND_RATIO", "0.85"))
 REMOVE_BG = os.environ.get("NO_REMOVE_BG", "") == ""
+STRAIGHTEN = os.environ.get("NO_STRAIGHTEN", "") == ""
 
 print(f"[image3d] loading TripoSR on {DEVICE} (mc_resolution={MC_RESOLUTION}) …", flush=True)
 _model = TSR.from_pretrained("stabilityai/TripoSR", config_name="config.yaml", weight_name="model.ckpt")
@@ -48,6 +51,55 @@ _model.to(DEVICE)
 _rembg = rembg.new_session()
 _lock = threading.Lock()   # the model + GPU memory are shared; serialise requests
 print("[image3d] ready.", flush=True)
+
+
+def straighten(mesh):
+    """Snap a tilted reconstruction to axis-aligned & upright.
+
+    TripoSR reconstructs the object in the camera's view, so a photo shot at a
+    slight angle or from above yields a mesh that leans. We find the object's
+    own box axes (the minimum-volume oriented bounding box) and rotate the mesh
+    so those axes line up with the world axes — keeping whichever box axis is
+    nearest the current 'up' (+Y, set by to_gradio_3d_orientation) as the new up,
+    and whichever is nearest the current 'right' as the new X. The object's
+    overall facing is preserved; only the lean is removed. The result stands
+    perpendicular to the floor with its faces parallel to the walls.
+
+    Best-effort: if the OBB can't be computed, the mesh is returned untouched.
+    """
+    try:
+        # transform maps the mesh into its OBB frame (axis-aligned, centred);
+        # R is its rotation part, so world axis k lands on column R[:, k].
+        transform, _extents = trimesh.bounds.oriented_bounds(mesh)
+    except Exception as exc:
+        print(f"[image3d] straighten skipped: {exc}", flush=True)
+        return mesh
+
+    R = transform[:3, :3]
+    up_in_box = R @ np.array([0.0, 1.0, 0.0])      # current up, in the OBB frame
+    right_in_box = R @ np.array([1.0, 0.0, 0.0])   # current right, in the OBB frame
+
+    # The OBB axis most aligned with the current up becomes the new +Y.
+    up_idx = int(np.argmax(np.abs(up_in_box)))
+    up_sign = 1.0 if up_in_box[up_idx] >= 0.0 else -1.0
+
+    # Of the two remaining OBB axes, the one most aligned with the current
+    # right becomes the new +X; the third is fixed by a right-handed cross.
+    remaining = [i for i in (0, 1, 2) if i != up_idx]
+    x_idx = remaining[int(np.argmax(np.abs(right_in_box[remaining])))]
+    x_sign = 1.0 if right_in_box[x_idx] >= 0.0 else -1.0
+
+    ex = np.zeros(3); ex[x_idx] = x_sign     # new X basis vector, in the OBB frame
+    ey = np.zeros(3); ey[up_idx] = up_sign   # new Y basis vector, in the OBB frame
+    ez = np.cross(ex, ey)                    # new Z, right-handed
+
+    # P rotates OBB-frame coords onto the upright world frame (rows are the
+    # new basis vectors). Compose with `transform` so it's one rigid move.
+    P = np.eye(4)
+    P[:3, :3] = np.vstack([ex, ey, ez])
+    out = mesh.copy()
+    out.apply_transform(P @ transform)
+    return out
 
 
 def generate_glb(image_bytes: bytes) -> bytes:
@@ -66,7 +118,9 @@ def generate_glb(image_bytes: bytes) -> bytes:
         scene_codes = _model([img], device=DEVICE)
     # has_vertex_color=True -> the mesh carries per-vertex colour (no UV bake needed).
     meshes = _model.extract_mesh(scene_codes, True, resolution=MC_RESOLUTION)
-    mesh = to_gradio_3d_orientation(meshes[0])   # upright, +Y up, for Godot
+    mesh = to_gradio_3d_orientation(meshes[0])   # rough +Y up, for Godot
+    if STRAIGHTEN:
+        mesh = straighten(mesh)   # remove the camera-angle lean; square to the axes
     data = mesh.export(file_type="glb")
     return data if isinstance(data, (bytes, bytearray)) else bytes(data)
 

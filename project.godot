@@ -15,8 +15,13 @@ config/features=PackedStringArray("4.7")
 
 window/size/viewport_width=1280
 window/size/viewport_height=720
-window/stretch/mode="canvas_items"
-window/stretch/aspect="keep"
+window/size/resizable=true
+; UI is a pixel-space overlay over a 3D view: don't scale the canvas with the
+; window (that made the overlay balloon on large/maximised windows and letterbox
+; on other aspect ratios). "disabled" keeps controls at native size; their
+; anchors reflow to whatever size the window is.
+window/stretch/mode="disabled"
+window/stretch/aspect="expand"
 
 [rendering]
 

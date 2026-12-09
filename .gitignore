@@ -13,3 +13,6 @@ config/secrets.cfg
 
 # Local archives / backups
 *.zip
+
+# LibreOffice lock files
+.~lock.*#

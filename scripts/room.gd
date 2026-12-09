@@ -101,6 +101,21 @@ var _make3d_auto: CheckBox = null
 var _selected: Node3D = null
 var _sel_box: MeshInstance3D = null
 
+# Orientation gimbal: an optional 3-ring rotate handle around the selected item.
+# It is off by default; a "Rotate" toggle appears in a contextual panel whenever a
+# (non-photo) item is selected. Dragging a ring tilts the item about that world
+# axis so a crooked model can be squared up to the floor and walls by hand.
+const GIMBAL_AXES := [Vector3.RIGHT, Vector3.UP, Vector3.BACK]          # X, Y, Z
+const GIMBAL_COLORS := [Color(0.96, 0.38, 0.40), Color(0.46, 0.90, 0.48), Color(0.42, 0.62, 1.0)]
+var _gimbal: Node3D = null
+var _gimbal_panel: Control = null         # contextual UI, shown only while selected
+var _gimbal_btn: Button = null            # the toggle that turns the gimbal on
+var _gimbal_on := false
+var _gimbal_drag_axis := -1               # 0/1/2 while dragging a ring, else -1
+var _gimbal_center := Vector3.ZERO        # ring centre in world space (fixed per drag)
+var _gimbal_radius := 1.0                 # ring radius in world units
+var _gimbal_last_angle := 0.0
+
 # Floor plan (generated from an uploaded top-down image). When a plan is loaded the
 # default square room is hidden and placement is done inside the labelled rooms.
 var _default_room_root: Node3D = null
@@ -757,6 +772,34 @@ func _build_ui() -> void:
 	_make3d_dialog.file_selected.connect(_on_make3d_chosen)
 	layer.add_child(_make3d_dialog)
 
+	# Contextual "orient" panel, top-right — hidden until an item is selected.
+	var gpanel := PanelContainer.new()
+	gpanel.theme = theme
+	gpanel.anchor_left = 1.0
+	gpanel.anchor_right = 1.0
+	gpanel.anchor_top = 0.0
+	gpanel.anchor_bottom = 0.0
+	gpanel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	gpanel.offset_right = -16
+	gpanel.offset_top = 16
+	gpanel.visible = false
+	layer.add_child(gpanel)
+	_gimbal_panel = gpanel
+	var grow := HBoxContainer.new()
+	grow.add_theme_constant_override("separation", 7)
+	var gm := _padded(12, 9)
+	gm.add_child(grow)
+	gpanel.add_child(gm)
+	grow.add_child(_mini_label("ORIENT"))
+	_gimbal_btn = Button.new()
+	_gimbal_btn.text = "⟳  Rotate"
+	_gimbal_btn.toggle_mode = true
+	_gimbal_btn.focus_mode = Control.FOCUS_NONE
+	_gimbal_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_gimbal_btn.tooltip_text = "Show a 3-axis gimbal to tilt this item (drag the coloured rings)."
+	_gimbal_btn.toggled.connect(_on_gimbal_toggled)
+	grow.add_child(_gimbal_btn)
+
 	_input.grab_focus()
 
 
@@ -1381,9 +1424,14 @@ func _unhandled_input(event: InputEvent) -> void:
 		match event.button_index:
 			MOUSE_BUTTON_LEFT:
 				if event.pressed:
-					_dragging = true
-					_press_pos = event.position
-					_press_moved = 0.0
+					# Grabbing a gimbal ring starts an orientation drag instead of
+					# orbiting the camera or re-selecting.
+					if not (_gimbal_on and _gimbal_begin(event.position)):
+						_dragging = true
+						_press_pos = event.position
+						_press_moved = 0.0
+				elif _gimbal_drag_axis != -1:
+					_gimbal_drag_axis = -1       # end an orientation drag; no re-select
 				else:
 					_dragging = false
 					if _press_moved < 6.0:   # a click, not a drag → select
@@ -1394,11 +1442,14 @@ func _unhandled_input(event: InputEvent) -> void:
 			MOUSE_BUTTON_WHEEL_DOWN:
 				_distance = clampf(_distance + 0.4, 2.5, 14.0)
 				_update_camera_transform()
-	elif event is InputEventMouseMotion and _dragging:
-		_press_moved += event.relative.length()
-		_yaw -= event.relative.x * 0.01
-		_pitch = clampf(_pitch + event.relative.y * 0.01, 0.02, 1.2)
-		_update_camera_transform()
+	elif event is InputEventMouseMotion:
+		if _gimbal_drag_axis != -1:
+			_gimbal_drag(event.position)   # dragging a ring rotates the item
+		elif _dragging:
+			_press_moved += event.relative.length()
+			_yaw -= event.relative.x * 0.01
+			_pitch = clampf(_pitch + event.relative.y * 0.01, 0.02, 1.2)
+			_update_camera_transform()
 
 
 # --- Selection & fine placement -------------------------------------------
@@ -1465,10 +1516,22 @@ func _select(node: Node3D) -> void:
 		add_child(_sel_box)
 	_sel_box.visible = true
 	_update_sel_box()
-	_set_feedback("Selected %s.  Arrows move · Shift = bigger steps · Q/E rotate · -/= resize · Del remove · Esc or click empty to deselect · click the box below to type again" % _label_of(node))
+	# The orientation gimbal only makes sense for free-standing items, not wall photos.
+	var can_orient := not node.has_meta("photo")
+	if _gimbal_panel != null:
+		_gimbal_panel.visible = can_orient
+	if can_orient:
+		if _gimbal_on:
+			_update_gimbal()   # re-centre the gimbal on the new item
+	else:
+		_set_gimbal(false)
+	_set_feedback("Selected %s.  Arrows move · Shift = bigger steps · Q/E rotate · -/= resize · Del remove · Esc or click empty to deselect · use ⟳ Rotate (top-right) to tilt it" % _label_of(node))
 
 
 func _deselect() -> void:
+	_set_gimbal(false)
+	if _gimbal_panel != null:
+		_gimbal_panel.visible = false
 	_selected = null
 	if _sel_box != null:
 		_sel_box.visible = false
@@ -1487,6 +1550,161 @@ func _update_sel_box() -> void:
 	var center := (box.position + box.size * 0.5) * s
 	# box center in world: selected origin + rotated local center
 	_sel_box.global_transform = Transform3D(_selected.global_transform.basis, _selected.global_position + _selected.global_transform.basis * center)
+	if _gimbal_on:
+		_update_gimbal()
+
+
+# --- Orientation gimbal ---------------------------------------------------
+
+func _on_gimbal_toggled(on: bool) -> void:
+	_set_gimbal(on)
+
+
+## Turn the gimbal on or off, keeping the toggle button and the 3D rings in step.
+func _set_gimbal(on: bool) -> void:
+	_gimbal_on = on and _selected != null and not _selected.has_meta("photo")
+	if _gimbal_btn != null and _gimbal_btn.button_pressed != _gimbal_on:
+		_gimbal_btn.set_pressed_no_signal(_gimbal_on)
+	_gimbal_drag_axis = -1
+	if _gimbal_on:
+		_ensure_gimbal()
+		_gimbal.visible = true
+		_update_gimbal()
+		_set_feedback("Rotate mode — drag a ring to tilt the %s:  red = X,  green = Y (turn),  blue = Z.  Toggle ⟳ Rotate off when it sits straight." % _label_of(_selected))
+	elif _gimbal != null:
+		_gimbal.visible = false
+
+
+## Build the three rings once (unit radius; scaled to the item in _update_gimbal).
+func _ensure_gimbal() -> void:
+	if _gimbal != null:
+		return
+	_gimbal = Node3D.new()
+	add_child(_gimbal)
+	for i in range(3):
+		var ring := MeshInstance3D.new()
+		var tm := TorusMesh.new()
+		tm.inner_radius = 0.98
+		tm.outer_radius = 1.03
+		tm.rings = 48
+		ring.mesh = tm
+		# A TorusMesh lies in the XZ plane (hole along Y). Tip it so ring i's hole
+		# points down its world axis: X-ring tipped about Z, Z-ring tipped about X.
+		if i == 0:
+			ring.rotation_degrees = Vector3(0, 0, 90)
+		elif i == 2:
+			ring.rotation_degrees = Vector3(90, 0, 0)
+		var m := StandardMaterial3D.new()
+		m.albedo_color = GIMBAL_COLORS[i]
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		m.no_depth_test = true            # always grabbable, even behind the mesh
+		m.render_priority = 2
+		ring.material_override = m
+		_gimbal.add_child(ring)
+
+
+## Centre and scale the gimbal on the current selection (kept world-axis aligned).
+func _update_gimbal() -> void:
+	if _gimbal == null or _selected == null:
+		return
+	var box := FurnitureLibrary.aabb_of(_selected)
+	var s: float = _selected.scale.x
+	var local_center: Vector3 = (box.position + box.size * 0.5) * s
+	_gimbal_center = _selected.global_position + _selected.global_transform.basis * local_center
+	_gimbal_radius = max(box.size.x, max(box.size.y, box.size.z)) * s * 0.5 * 1.35 + 0.12
+	_gimbal.global_position = _gimbal_center
+	_gimbal.global_rotation = Vector3.ZERO     # rings follow the world axes
+	_gimbal.scale = Vector3(_gimbal_radius, _gimbal_radius, _gimbal_radius)
+
+
+## Which ring (0/1/2) does the screen ray graze, or -1. Uses each ring's plane.
+func _gimbal_pick(screen_pos: Vector2) -> int:
+	if _camera == null:
+		return -1
+	var o := _camera.project_ray_origin(screen_pos)
+	var d := _camera.project_ray_normal(screen_pos)
+	var best := -1
+	var best_err := INF
+	var tol: float = _gimbal_radius * 0.18
+	for i in range(3):
+		var a: Vector3 = GIMBAL_AXES[i]
+		var denom: float = d.dot(a)
+		if absf(denom) < 1e-5:
+			continue                         # ray parallel to this ring's plane
+		var t: float = (_gimbal_center - o).dot(a) / denom
+		if t <= 0.0:
+			continue
+		var hit: Vector3 = o + d * t
+		var err: float = absf(hit.distance_to(_gimbal_center) - _gimbal_radius)
+		if err < tol and err < best_err:
+			best_err = err
+			best = i
+	return best
+
+
+## Angle of the screen ray's hit point around ring `axis_i`, in that ring's plane.
+func _gimbal_angle_at(screen_pos: Vector2, axis_i: int) -> float:
+	var a: Vector3 = GIMBAL_AXES[axis_i]
+	var o := _camera.project_ray_origin(screen_pos)
+	var d := _camera.project_ray_normal(screen_pos)
+	var denom: float = d.dot(a)
+	if absf(denom) < 1e-5:
+		return _gimbal_last_angle
+	var t: float = (_gimbal_center - o).dot(a) / denom
+	var hit: Vector3 = o + d * t - _gimbal_center
+	var ref := Vector3.UP if absf(a.dot(Vector3.UP)) < 0.99 else Vector3.RIGHT
+	var u := a.cross(ref).normalized()
+	var v := a.cross(u)
+	return atan2(hit.dot(v), hit.dot(u))
+
+
+func _gimbal_begin(screen_pos: Vector2) -> bool:
+	var axis := _gimbal_pick(screen_pos)
+	if axis == -1:
+		return false
+	_gimbal_drag_axis = axis
+	_gimbal_last_angle = _gimbal_angle_at(screen_pos, axis)
+	return true
+
+
+func _gimbal_drag(screen_pos: Vector2) -> void:
+	if _gimbal_drag_axis == -1 or _selected == null:
+		return
+	var ang := _gimbal_angle_at(screen_pos, _gimbal_drag_axis)
+	var delta := ang - _gimbal_last_angle
+	if delta > PI:
+		delta -= TAU
+	elif delta < -PI:
+		delta += TAU
+	_gimbal_last_angle = ang
+	# Rotate about the world axis through the item's origin (scale preserved), then
+	# drop it back onto the floor and keep it inside the room.
+	_selected.global_rotate(GIMBAL_AXES[_gimbal_drag_axis], delta)
+	_reseat_selected()
+	_update_sel_box()   # also re-centres the gimbal (the item just moved)…
+	# …so re-baseline the drag angle against the moved centre to avoid drift.
+	_gimbal_last_angle = _gimbal_angle_at(screen_pos, _gimbal_drag_axis)
+
+
+## Re-seat the selected item so its lowest point rests on the floor (y = 0) and its
+## footprint stays inside the room, using its true world bounds (handles any tilt).
+func _reseat_selected() -> void:
+	if _selected == null:
+		return
+	var wa := _world_aabb(_selected)
+	var halfx := ROOM_SIZE * 0.5
+	var halfz := ROOM_SIZE * 0.5
+	if not _plan.is_empty():
+		halfx = float(_plan["world_w"]) * 0.5
+		halfz = float(_plan["world_h"]) * 0.5
+	var hx: float = wa.size.x * 0.5
+	var hz: float = wa.size.z * 0.5
+	var cx: float = wa.position.x + hx
+	var cz: float = wa.position.z + hz
+	_selected.position.x += clampf(cx, -halfx + WALL_GAP + hx, halfx - WALL_GAP - hx) - cx
+	_selected.position.z += clampf(cz, -halfz + WALL_GAP + hz, halfz - WALL_GAP - hz) - cz
+	_selected.position.y += -wa.position.y
 
 
 func _nudge(delta: Vector3) -> void:
