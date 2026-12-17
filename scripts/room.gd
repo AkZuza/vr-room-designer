@@ -1903,31 +1903,135 @@ func _floor_quad(st: SurfaceTool, col: Color, x0: float, x1: float, z0: float, z
 		st.add_vertex(v)
 
 
-## Uniform, opaque walls built around each detected room's rectangle (from the room
-## BOUNDS, not the raw wall pixels), so every wall is the same thickness and each
-## room comes out as a clean solid box — rather than the jagged, pixel-exact outline
-## traced straight from the image.
+## Uniform, opaque walls for the plan. Rather than boxing each room separately (which
+## leaves a doubled wall with a gap wherever two rooms sit side by side — the walls
+## look "broken" into room-sized boxes), this collects every room's edges and WELDS
+## the ones that lie on the same line into a single continuous wall. A boundary shared
+## by two rooms becomes one divider; the outer edges join into one perimeter. Each
+## finished wall run is a single solid piece. Walls with a room on only one side are
+## the exterior (and take part in the dollhouse cutaway); walls with rooms on both
+## sides are interior dividers and stay solid.
+const _PLAN_WALL_T := 0.12            # uniform wall thickness, in metres
+const _PLAN_WELD_TOL := 0.5           # edges within this distance are treated as one wall line
+
 func _build_plan_walls(_plan_unused: Dictionary) -> Node3D:
 	var holder := Node3D.new()
 	holder.name = "PlanWalls"
 	var h := FloorPlan.WALL_HEIGHT
-	var t := 0.12                      # uniform wall thickness, in metres
 	_plan_wall_mat = _wall_material()  # opaque, shared by every segment
+
+	# Every room edge, split into vertical lines (constant x) and horizontal (constant z).
+	# Each edge: c = the line's coordinate, a..b = the span along the wall.
+	var vert: Array = []
+	var horiz: Array = []
 	for r in _rooms:
 		var b: Rect2 = r["bounds_m"]
 		var x0 := b.position.x
 		var z0 := b.position.y
 		var x1 := b.position.x + b.size.x
 		var z1 := b.position.y + b.size.y
-		var cx := (x0 + x1) * 0.5
-		var cz := (z0 + z1) * 0.5
-		var lx := (x1 - x0) + t         # overrun the corners so they close cleanly
-		var lz := (z1 - z0) + t
-		_plan_wall(holder, Vector3(cx, h * 0.5, z0), Vector3(lx, h, t), Vector3(0, 0, -1))  # back
-		_plan_wall(holder, Vector3(cx, h * 0.5, z1), Vector3(lx, h, t), Vector3(0, 0, 1))   # front
-		_plan_wall(holder, Vector3(x0, h * 0.5, cz), Vector3(t, h, lz), Vector3(-1, 0, 0))  # left
-		_plan_wall(holder, Vector3(x1, h * 0.5, cz), Vector3(t, h, lz), Vector3(1, 0, 0))   # right
+		vert.append({"c": x0, "a": z0, "b": z1})
+		vert.append({"c": x1, "a": z0, "b": z1})
+		horiz.append({"c": z0, "a": x0, "b": x1})
+		horiz.append({"c": z1, "a": x0, "b": x1})
+
+	_weld_and_build(holder, vert, h, true)
+	_weld_and_build(holder, horiz, h, false)
 	return holder
+
+
+## Weld co-linear, overlapping edges into continuous wall runs and build each as one box.
+func _weld_and_build(holder: Node, edges: Array, h: float, vertical: bool) -> void:
+	var n := edges.size()
+	if n == 0:
+		return
+	var t := _PLAN_WALL_T
+	var tol := _PLAN_WELD_TOL
+
+	# Union-find: join two edges that sit on the same line (|Δc| ≤ tol) and overlap in span.
+	var parent := PackedInt32Array()
+	parent.resize(n)
+	for i in n:
+		parent[i] = i
+	for i in n:
+		for j in range(i + 1, n):
+			var ei: Dictionary = edges[i]
+			var ej: Dictionary = edges[j]
+			if absf(ei["c"] - ej["c"]) > tol:
+				continue
+			# spans overlap (touching counts) → same physical wall line
+			if minf(ei["b"], ej["b"]) + 0.02 < maxf(ei["a"], ej["a"]):
+				continue
+			var ri := _uf_find(parent, i)
+			var rj := _uf_find(parent, j)
+			if ri != rj:
+				parent[rj] = ri
+
+	# Gather components → one wall run each.
+	var comps: Dictionary = {}
+	for i in n:
+		var root := _uf_find(parent, i)
+		if not comps.has(root):
+			comps[root] = []
+		comps[root].append(edges[i])
+
+	for root in comps:
+		var members: Array = comps[root]
+		var csum := 0.0
+		var lo := INF
+		var hi := -INF
+		for e in members:
+			csum += e["c"]
+			lo = minf(lo, e["a"])
+			hi = maxf(hi, e["b"])
+		var cc := csum / members.size()
+		var mid := (lo + hi) * 0.5
+		var span := (hi - lo) + t      # overrun so runs meet cleanly at corners
+
+		# Which sides have a room? Decides exterior (cutaway) vs interior divider.
+		var side_lo := _span_has_room(cc - 0.18, lo, hi, vertical)
+		var side_hi := _span_has_room(cc + 0.18, lo, hi, vertical)
+		var nrm := Vector3.ZERO
+		if vertical:
+			if side_lo and not side_hi:
+				nrm = Vector3(1, 0, 0)    # room on -x → exterior faces +x
+			elif side_hi and not side_lo:
+				nrm = Vector3(-1, 0, 0)
+			_plan_wall(holder, Vector3(cc, h * 0.5, mid), Vector3(t, h, span), nrm)
+		else:
+			if side_lo and not side_hi:
+				nrm = Vector3(0, 0, 1)    # room on -z → exterior faces +z
+			elif side_hi and not side_lo:
+				nrm = Vector3(0, 0, -1)
+			_plan_wall(holder, Vector3(mid, h * 0.5, cc), Vector3(span, h, t), nrm)
+
+
+func _uf_find(parent: PackedInt32Array, x: int) -> int:
+	while parent[x] != x:
+		parent[x] = parent[parent[x]]
+		x = parent[x]
+	return x
+
+
+## True if any room covers a point just off one side of a wall line. For a vertical
+## wall `perp` is the x to test and the span runs in z; for a horizontal wall it's the z.
+func _span_has_room(perp: float, lo: float, hi: float, vertical: bool) -> bool:
+	for k in 5:
+		var s: float = lerpf(lo, hi, (float(k) + 0.5) / 5.0)
+		var px := perp if vertical else s
+		var pz := s if vertical else perp
+		if _point_in_any_room(px, pz):
+			return true
+	return false
+
+
+func _point_in_any_room(px: float, pz: float) -> bool:
+	for r in _rooms:
+		var b: Rect2 = r["bounds_m"]
+		if px >= b.position.x and px <= b.position.x + b.size.x \
+				and pz >= b.position.y and pz <= b.position.y + b.size.y:
+			return true
+	return false
 
 
 func _plan_wall(holder: Node, pos: Vector3, size: Vector3, outward: Vector3) -> void:
