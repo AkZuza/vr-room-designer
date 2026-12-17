@@ -8,11 +8,13 @@ extends Node3D
 ##
 ## Controls:
 ##   Type a command + Enter   e.g. "put a sofa on the back wall", "move the chair right", "remove the lamp"
-##   Left-drag                orbit the camera
-##   Wheel                    zoom
-##   Space                    toggle the webcam backdrop
-##   R                        reset the view
-##   Esc                      quit
+##   Orbit view (default)     left-drag to orbit · wheel to zoom · click a piece to select it
+##   F / Tab                  switch between Orbit (dollhouse) and Walk (first-person) views
+##   Walk view                W A S D to move, mouse to look, Esc to step back to Orbit
+##   Door tool (UI)           carve a doorway into any wall of the default room
+##   Space                    toggle the webcam backdrop (Orbit only)
+##   R                        reset the orbit view
+##   Esc                      deselect / leave Walk / quit
 
 const FurnitureLibrary := preload("res://scripts/furniture_library.gd")
 const CommandParser := preload("res://scripts/command_parser.gd")
@@ -35,6 +37,16 @@ const ROTATE_FINE := 1.0
 const ROTATE_COARSE := 15.0
 const SCALE_STEP := 1.05
 
+# First-person ("walk") mode.
+const FP_EYE_HEIGHT := 1.6       # camera height while walking, in metres
+const FP_SPEED := 2.6            # movement speed, metres/second
+const FP_MOUSE_SENS := 0.0028   # radians per pixel of mouse motion
+
+# Doors carved into the default room's walls.
+const WALL_THICK := 0.09        # default-room wall thickness
+const DOOR_W := 0.92            # doorway width
+const DOOR_H := 2.02            # doorway height
+
 # Wall photos (uploaded images hung on a wall).
 const PHOTO_MAX := 1.4           # longest edge of an uploaded photo, in metres
 const PHOTO_Y := 1.3             # height of the photo's centre
@@ -55,6 +67,13 @@ const UI_TEXT_MUTED := Color(0.60, 0.66, 0.76)
 const UI_BORDER := Color(1, 1, 1, 0.10)
 const UI_OK := Color(0.52, 0.93, 0.62)
 const UI_WARN := Color(1.0, 0.76, 0.38)
+const UI_ACCENT2 := Color(0.62, 0.46, 0.99)       # violet — paired with the cyan accent for gradients
+const UI_PANEL := Color(0.050, 0.060, 0.095, 0.93) # the floating window's glass fill
+const UI_HEADER_HOVER := Color(1, 1, 1, 0.055)     # section-header hover wash
+
+# Collapsible section carets.
+const CARET_OPEN := "▾"
+const CARET_SHUT := "▸"
 
 var _feed: CameraFeed
 var _cam_tex: CameraTexture
@@ -131,6 +150,53 @@ var _distance := 5.2
 var _dragging := false
 var _press_pos := Vector2.ZERO
 var _press_moved := 0.0
+
+# View mode: ORBIT is the dollhouse overview; WALK is a first-person walk-through.
+enum ViewMode { ORBIT, WALK }
+var _mode: int = ViewMode.ORBIT
+var _fp_pos := Vector3(0.0, FP_EYE_HEIGHT, 1.4)
+var _fp_yaw := 0.0              # yaw 0 looks toward -Z (into the room from the front)
+var _fp_pitch := 0.0
+var _orbit_btn: Button = null
+var _walk_btn: Button = null
+
+# Default-room walls, kept per-side so one wall can be rebuilt when a door is added
+# or removed, and so the near walls can be hidden for the dollhouse cutaway.
+var _wall_nodes: Dictionary = {}        # wall name -> Node3D holder
+var _wall_normals: Dictionary = {}      # wall name -> outward Vector3
+var _doors: Dictionary = {}             # wall name -> { "slot": String }
+var _door_wall_btn: OptionButton = null
+var _door_slot_btn: OptionButton = null
+
+# ImGui-style floating control panel: a draggable glass window whose sections fold.
+var _ui_panel: PanelContainer = null
+var _ui_body: VBoxContainer = null           # everything below the title bar (collapse target)
+var _ui_sections: VBoxContainer = null
+var _ui_collapsed := false
+var _ui_collapse_btn: Button = null
+var _ui_drag := false
+var _ui_drag_off := Vector2.ZERO
+
+# Independent global scales. The room shell and the furniture are resized apart, so
+# the space can be made to feel like a real (larger) room and its contents fitted to
+# it in one step instead of rescaling each piece. Room scale applies to the built-in
+# room; the floor-plan footprint is fixed by the drawing.
+const ROOM_SCALE_MIN := 0.5
+const ROOM_SCALE_MAX := 3.0
+const FURN_SCALE_MIN := 0.3
+const FURN_SCALE_MAX := 3.0
+const SCALE_NUDGE := 0.1
+var _room_scale := 1.0
+var _room_size: float = ROOM_SIZE       # effective footprint = ROOM_SIZE * _room_scale
+var _furniture_scale := 1.0
+var _room_scale_lbl: Label = null
+var _furn_scale_lbl: Label = null
+
+# Floor-plan materials, kept so WALK mode can make them solid and the overview
+# keeps them see-through (so the plan stays readable from above).
+var _plan_wall_mat: StandardMaterial3D = null
+var _plan_floor_mat: StandardMaterial3D = null
+var _plan_walls_holder: Node3D = null       # holder of the plan wall segments (for cutaway)
 
 
 func _ready() -> void:
@@ -213,17 +279,29 @@ func _load_llm() -> void:
 
 
 func _setup_environment() -> void:
+	# Key light with soft shadows for a grounded, "real room" look.
 	var light := DirectionalLight3D.new()
-	light.rotation_degrees = Vector3(-52.0, -40.0, 0.0)
-	light.light_energy = 1.1
+	light.rotation_degrees = Vector3(-55.0, -48.0, 0.0)
+	light.light_energy = 1.25
+	light.light_color = Color(1.0, 0.97, 0.9)
+	light.shadow_enabled = true
+	light.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL
+	light.shadow_bias = 0.04
 	add_child(light)
+
+	# A cool fill from the opposite side so shadowed faces don't go black.
+	var fill := DirectionalLight3D.new()
+	fill.rotation_degrees = Vector3(-18.0, 128.0, 0.0)
+	fill.light_energy = 0.4
+	fill.light_color = Color(0.78, 0.84, 1.0)
+	add_child(fill)
 
 	var env := Environment.new()
 	env.background_mode = Environment.BG_COLOR
-	env.background_color = Color(0.09, 0.09, 0.12)
+	env.background_color = Color(0.07, 0.08, 0.10)
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	env.ambient_light_color = Color(1.0, 1.0, 1.0)
-	env.ambient_light_energy = 0.55
+	env.ambient_light_color = Color(0.86, 0.89, 0.96)
+	env.ambient_light_energy = 0.45
 	var we := WorldEnvironment.new()
 	we.environment = env
 	add_child(we)
@@ -254,37 +332,138 @@ func _build_room() -> void:
 	_default_room_root = Node3D.new()
 	_default_room_root.name = "DefaultRoom"
 	add_child(_default_room_root)
-	var half := ROOM_SIZE * 0.5
 
+	# Solid wooden floor.
 	var floor_mesh := MeshInstance3D.new()
 	var fbox := BoxMesh.new()
-	fbox.size = Vector3(ROOM_SIZE, 0.04, ROOM_SIZE)
+	fbox.size = Vector3(_room_size, 0.06, _room_size)
 	floor_mesh.mesh = fbox
-	floor_mesh.position = Vector3(0.0, -0.02, 0.0)
-	floor_mesh.material_override = _room_material(Color(0.25, 0.7, 0.95), 0.22)
+	floor_mesh.position = Vector3(0.0, -0.03, 0.0)
+	floor_mesh.material_override = _floor_material()
 	_default_room_root.add_child(floor_mesh)
 
-	var wall_col := Color(0.55, 0.8, 1.0)
-	_add_wall(Vector3(0.0, WALL_HEIGHT * 0.5, -half), Vector3(ROOM_SIZE, WALL_HEIGHT, 0.04), wall_col)
-	_add_wall(Vector3(0.0, WALL_HEIGHT * 0.5, half), Vector3(ROOM_SIZE, WALL_HEIGHT, 0.04), wall_col)
-	_add_wall(Vector3(half, WALL_HEIGHT * 0.5, 0.0), Vector3(0.04, WALL_HEIGHT, ROOM_SIZE), wall_col)
-	_add_wall(Vector3(-half, WALL_HEIGHT * 0.5, 0.0), Vector3(0.04, WALL_HEIGHT, ROOM_SIZE), wall_col)
+	# Thin skirting around the base of the walls for a finished look.
+	var half := _room_size * 0.5
+	var skirt := _solid_mat(Color(0.86, 0.84, 0.80), 0.8)
+	_add_box(_default_room_root, Vector3(0, 0.05, -half), Vector3(_room_size, 0.1, WALL_THICK + 0.02), skirt)
+	_add_box(_default_room_root, Vector3(0, 0.05, half), Vector3(_room_size, 0.1, WALL_THICK + 0.02), skirt)
+	_add_box(_default_room_root, Vector3(half, 0.05, 0), Vector3(WALL_THICK + 0.02, 0.1, _room_size), skirt)
+	_add_box(_default_room_root, Vector3(-half, 0.05, 0), Vector3(WALL_THICK + 0.02, 0.1, _room_size), skirt)
 
-	var edge_col := Color(0.3, 0.9, 1.0)
-	_add_box(_default_room_root, Vector3(0.0, 0.01, -half), Vector3(ROOM_SIZE, 0.03, 0.06), _solid_material(edge_col))
-	_add_box(_default_room_root, Vector3(0.0, 0.01, half), Vector3(ROOM_SIZE, 0.03, 0.06), _solid_material(edge_col))
-	_add_box(_default_room_root, Vector3(half, 0.01, 0.0), Vector3(0.06, 0.03, ROOM_SIZE), _solid_material(edge_col))
-	_add_box(_default_room_root, Vector3(-half, 0.01, 0.0), Vector3(0.06, 0.03, ROOM_SIZE), _solid_material(edge_col))
+	_wall_normals = {
+		"north": Vector3(0, 0, -1), "south": Vector3(0, 0, 1),
+		"east": Vector3(1, 0, 0), "west": Vector3(-1, 0, 0),
+	}
+	for w in ["north", "south", "east", "west"]:
+		_build_default_wall(w)
 
 
-func _add_wall(pos: Vector3, size: Vector3, col: Color) -> void:
-	var wall := MeshInstance3D.new()
-	var box := BoxMesh.new()
-	box.size = size
-	wall.mesh = box
-	wall.position = pos
-	wall.material_override = _room_material(col, 0.12)
-	_default_room_root.add_child(wall)
+## Build (or rebuild) one wall of the default square room into its own holder node,
+## carving a doorway when _doors has an entry for this wall. Walls along X are the
+## north/south pair; walls along Z are east/west.
+func _build_default_wall(wall: String) -> void:
+	if _wall_nodes.has(wall) and is_instance_valid(_wall_nodes[wall]):
+		_wall_nodes[wall].queue_free()
+	var holder := Node3D.new()
+	holder.name = "wall_" + wall
+	_default_room_root.add_child(holder)
+	_wall_nodes[wall] = holder
+
+	var half := _room_size * 0.5
+	var along_x := (wall == "north" or wall == "south")
+	var fixed := -half if wall == "north" else (half if wall == "south" else (half if wall == "east" else -half))
+	var mat := _wall_material()
+
+	var door = _doors.get(wall, null)
+	if door == null:
+		_wall_seg(holder, along_x, fixed, 0.0, _room_size, WALL_HEIGHT * 0.5, WALL_HEIGHT, mat)
+		_set_wall_shadow(holder)
+		return
+
+	# Doorway: clamp the opening so it stays inside the wall span.
+	var u: float = _slot_sign(String(door.get("slot", "center"))) * (_room_size * 0.3)
+	var lo: float = clampf(u - DOOR_W * 0.5, -half + 0.06, half - DOOR_W - 0.06)
+	var door_lo := lo
+	var door_hi := lo + DOOR_W
+	var center := (door_lo + door_hi) * 0.5
+
+	var left_w := door_lo + half
+	if left_w > 0.02:
+		_wall_seg(holder, along_x, fixed, (-half + door_lo) * 0.5, left_w, WALL_HEIGHT * 0.5, WALL_HEIGHT, mat)
+	var right_w := half - door_hi
+	if right_w > 0.02:
+		_wall_seg(holder, along_x, fixed, (door_hi + half) * 0.5, right_w, WALL_HEIGHT * 0.5, WALL_HEIGHT, mat)
+	# Lintel above the opening.
+	var lintel_h := WALL_HEIGHT - DOOR_H
+	if lintel_h > 0.02:
+		_wall_seg(holder, along_x, fixed, center, DOOR_W, DOOR_H + lintel_h * 0.5, lintel_h, mat)
+
+	_build_door_dressing(holder, wall, along_x, fixed, center)
+	_set_wall_shadow(holder)
+
+
+## Add one box to a wall holder in along-wall ("u") coordinates. For a wall running
+## along X, u maps to X and the thickness lies along Z; for a wall along Z it is the
+## other way round.
+func _wall_seg(holder: Node, along_x: bool, fixed: float, uc: float, uw: float, yc: float, yh: float, mat: Material) -> void:
+	if along_x:
+		_add_box(holder, Vector3(uc, yc, fixed), Vector3(uw, yh, WALL_THICK), mat)
+	else:
+		_add_box(holder, Vector3(fixed, yc, uc), Vector3(WALL_THICK, yh, uw), mat)
+
+
+## Frame the opening and hang an ajar door slab that swings into the room.
+func _build_door_dressing(holder: Node, wall: String, along_x: bool, fixed: float, center: float) -> void:
+	var frame := _solid_mat(Color(0.33, 0.24, 0.17), 0.7)
+	var ft := WALL_THICK + 0.05
+	var jamb := 0.07
+	var hlo := center - DOOR_W * 0.5
+	var hhi := center + DOOR_W * 0.5
+	# Side jambs + head.
+	_frame_box(holder, along_x, fixed, hlo - jamb * 0.5, jamb, DOOR_H * 0.5, DOOR_H, ft, frame)
+	_frame_box(holder, along_x, fixed, hhi + jamb * 0.5, jamb, DOOR_H * 0.5, DOOR_H, ft, frame)
+	_frame_box(holder, along_x, fixed, center, DOOR_W + jamb * 2.0, DOOR_H - jamb * 0.5, jamb, ft, frame)
+
+	# Ajar slab, hinged at the "low-u" jamb, swinging toward the room interior.
+	var pivot := Node3D.new()
+	if along_x:
+		pivot.position = Vector3(hlo + 0.03, 0.0, fixed)
+	else:
+		pivot.position = Vector3(fixed, 0.0, hlo + 0.03)
+	# Open angle: swing the free end from along-wall toward the inside normal.
+	var open_deg := -72.0 if (wall == "north" or wall == "east") else 72.0
+	pivot.rotation_degrees = Vector3(0, open_deg, 0)
+	holder.add_child(pivot)
+	var slab_w := DOOR_W - 0.06
+	var slab := MeshInstance3D.new()
+	var sbox := BoxMesh.new()
+	sbox.size = Vector3(slab_w, DOOR_H - 0.06, 0.05) if along_x else Vector3(0.05, DOOR_H - 0.06, slab_w)
+	slab.mesh = sbox
+	slab.position = Vector3(slab_w * 0.5, (DOOR_H - 0.06) * 0.5, 0.0) if along_x else Vector3(0.0, (DOOR_H - 0.06) * 0.5, slab_w * 0.5)
+	slab.material_override = _solid_mat(Color(0.55, 0.42, 0.30), 0.55)
+	slab.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	pivot.add_child(slab)
+	# A little handle.
+	var handle := MeshInstance3D.new()
+	var hbox := BoxMesh.new()
+	hbox.size = Vector3(0.05, 0.05, 0.12)
+	handle.mesh = hbox
+	handle.position = Vector3(slab_w - 0.12, DOOR_H * 0.45, 0.08) if along_x else Vector3(0.08, DOOR_H * 0.45, slab_w - 0.12)
+	handle.material_override = _solid_mat(Color(0.82, 0.78, 0.5), 0.3, 0.8)
+	pivot.add_child(handle)
+
+
+func _frame_box(holder: Node, along_x: bool, fixed: float, uc: float, uw: float, yc: float, yh: float, t: float, mat: Material) -> void:
+	if along_x:
+		_add_box(holder, Vector3(uc, yc, fixed), Vector3(uw, yh, t), mat)
+	else:
+		_add_box(holder, Vector3(fixed, yc, uc), Vector3(t, yh, uw), mat)
+
+
+func _set_wall_shadow(holder: Node) -> void:
+	for c in holder.get_children():
+		if c is GeometryInstance3D:
+			(c as GeometryInstance3D).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 
 
 func _add_box(parent: Node, pos: Vector3, size: Vector3, mat: Material) -> void:
@@ -297,18 +476,200 @@ func _add_box(parent: Node, pos: Vector3, size: Vector3, mat: Material) -> void:
 	parent.add_child(mi)
 
 
-func _room_material(col: Color, alpha: float) -> StandardMaterial3D:
-	var m := StandardMaterial3D.new()
-	m.albedo_color = Color(col.r, col.g, col.b, alpha)
-	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	m.cull_mode = BaseMaterial3D.CULL_DISABLED
-	return m
+func _wall_material() -> StandardMaterial3D:
+	return _solid_mat(Color(0.90, 0.88, 0.83), 0.96)
 
 
-func _solid_material(col: Color) -> StandardMaterial3D:
+func _floor_material() -> StandardMaterial3D:
+	return _solid_mat(Color(0.44, 0.33, 0.23), 0.75)
+
+
+func _solid_mat(col: Color, rough: float = 0.9, metal: float = 0.0) -> StandardMaterial3D:
 	var m := StandardMaterial3D.new()
 	m.albedo_color = col
+	m.roughness = rough
+	m.metallic = metal
 	return m
+
+
+## Dollhouse cutaway: in the orbit overview, hide whichever walls sit between the
+## camera and the rooms so the (opaque) interior and the colour-coded floors stay
+## visible; in WALK every wall is solid. Applies to BOTH the default room and the
+## floor-plan walls.
+func _update_wall_cutaway() -> void:
+	var walk := _mode == ViewMode.WALK
+	var to_cam := Vector3.ZERO
+	if _camera != null:
+		to_cam = _camera.global_position - Vector3(0, WALL_HEIGHT * 0.5, 0)
+		to_cam.y = 0.0
+		if to_cam.length() > 0.001:
+			to_cam = to_cam.normalized()
+
+	# Default room (only meaningful while it is shown).
+	var def_show_all := walk or _default_room_root == null or not _default_room_root.visible
+	for w in _wall_nodes:
+		if not is_instance_valid(_wall_nodes[w]):
+			continue
+		if def_show_all:
+			_wall_nodes[w].visible = true
+		else:
+			var n: Vector3 = _wall_normals.get(w, Vector3.ZERO)
+			_wall_nodes[w].visible = to_cam.dot(n) < 0.30
+
+	# Floor-plan walls (each segment carries its outward normal).
+	if _plan_walls_holder != null and is_instance_valid(_plan_walls_holder):
+		for seg in _plan_walls_holder.get_children():
+			if not (seg is MeshInstance3D):
+				continue
+			if walk:
+				seg.visible = true
+			else:
+				var pn: Vector3 = seg.get_meta("wall_normal", Vector3.ZERO)
+				seg.visible = to_cam.dot(pn) < 0.30
+
+
+# --- Doors ----------------------------------------------------------------
+
+const _DOOR_WALLS := ["north", "west", "east", "south"]   # UI option order
+const _DOOR_SLOTS := ["left", "center", "right"]
+
+func _wall_label(wall: String) -> String:
+	match wall:
+		"north": return "back"
+		"south": return "front"
+		"east": return "right"
+		"west": return "left"
+	return wall
+
+
+func _selected_door_wall() -> String:
+	var i := _door_wall_btn.selected if _door_wall_btn != null else 0
+	return _DOOR_WALLS[i] if i >= 0 and i < _DOOR_WALLS.size() else "north"
+
+
+func _on_add_door() -> void:
+	if not _plan.is_empty():
+		_set_feedback("The door tool works in the default room. (Floor-plan openings come from the plan image itself.)", "error")
+		return
+	var wall := _selected_door_wall()
+	var si := _door_slot_btn.selected if _door_slot_btn != null else 1
+	var slot: String = _DOOR_SLOTS[si] if si >= 0 and si < _DOOR_SLOTS.size() else "center"
+	_doors[wall] = {"slot": slot}
+	_build_default_wall(wall)
+	_update_wall_cutaway()
+	_set_feedback("Door on the %s wall (%s).  ·  Switch to Walk to step through it." % [_wall_label(wall), slot], "ok")
+
+
+func _on_remove_door() -> void:
+	var wall := _selected_door_wall()
+	if _doors.has(wall):
+		_doors.erase(wall)
+		_build_default_wall(wall)
+		_update_wall_cutaway()
+		_set_feedback("Removed the door from the %s wall." % _wall_label(wall), "ok")
+	else:
+		_set_feedback("No door on the %s wall yet." % _wall_label(wall))
+
+
+# --- Global room & furniture scale ----------------------------------------
+
+func _nudge_room_scale(delta: float) -> void:
+	_set_room_scale(_room_scale + delta)
+
+
+func _nudge_furniture_scale(delta: float) -> void:
+	_set_furniture_scale(_furniture_scale + delta)
+
+
+## Resize the built-in room shell (footprint only; ceiling height is unchanged).
+func _set_room_scale(v: float) -> void:
+	if not _plan.is_empty():
+		_set_feedback("Room size comes from the floor plan — clear it to resize the built-in room.")
+		return
+	var nv := clampf(v, ROOM_SCALE_MIN, ROOM_SCALE_MAX)
+	if is_equal_approx(nv, _room_scale):
+		_update_scale_labels()
+		return
+	_room_scale = nv
+	_room_size = ROOM_SIZE * _room_scale
+	_rebuild_default_room()
+	for e in _placed:
+		var n: Node3D = e.get("node")
+		if not is_instance_valid(n):
+			continue
+		if e.get("photo", false):
+			_reseat_photo(e)
+		else:
+			n.position = _clamp_pos(n.position, n, n.rotation_degrees.y)
+	if _selected != null:
+		_update_sel_box()
+	if _mode == ViewMode.ORBIT:
+		_distance = clampf(_room_size * 1.3, 3.0, 18.0)
+		_update_camera_transform()
+	else:
+		_clamp_fp_pos()
+		_update_fp_camera()
+	_update_scale_labels()
+	_set_feedback("Room scaled to %d%%  (%.1f × %.1f m)." % [roundi(_room_scale * 100.0), _room_size, _room_size], "ok")
+
+
+## Resize every placed furniture item together, keeping each inside the room.
+func _set_furniture_scale(v: float) -> void:
+	var nv := clampf(v, FURN_SCALE_MIN, FURN_SCALE_MAX)
+	if is_equal_approx(nv, _furniture_scale):
+		_update_scale_labels()
+		return
+	var ratio := nv / _furniture_scale
+	_furniture_scale = nv
+	for e in _placed:
+		if e.get("photo", false):
+			continue
+		var n: Node3D = e.get("node")
+		if not is_instance_valid(n):
+			continue
+		n.scale *= ratio
+		n.position = _clamp_pos(n.position, n, n.rotation_degrees.y)
+	if _selected != null and not _selected.has_meta("photo"):
+		_update_sel_box()
+		if _gimbal_on:
+			_update_gimbal()
+	_update_scale_labels()
+	_set_feedback("All furniture scaled to %d%%." % roundi(_furniture_scale * 100.0), "ok")
+
+
+## Free and rebuild the default room at the current _room_size (doors preserved).
+func _rebuild_default_room() -> void:
+	if _default_room_root != null and is_instance_valid(_default_room_root):
+		_default_room_root.queue_free()
+	_default_room_root = null
+	_wall_nodes.clear()
+	_build_room()
+	_default_room_root.visible = _plan.is_empty()
+	_update_wall_cutaway()
+
+
+## Re-seat a wall photo against its wall after the room has been resized.
+func _reseat_photo(e: Dictionary) -> void:
+	var n: Node3D = e.get("node")
+	if not is_instance_valid(n):
+		return
+	var half := _room_size * 0.5
+	var inset := 0.02 + PHOTO_GAP
+	var lim := maxf(0.0, half - inset - 0.1)
+	var p := n.position
+	match String(e.get("wall", "north")):
+		"south": p.z = half - inset; p.x = clampf(p.x, -lim, lim)
+		"east": p.x = half - inset; p.z = clampf(p.z, -lim, lim)
+		"west": p.x = -half + inset; p.z = clampf(p.z, -lim, lim)
+		_: p.z = -half + inset; p.x = clampf(p.x, -lim, lim)
+	n.position = p
+
+
+func _update_scale_labels() -> void:
+	if _room_scale_lbl != null:
+		_room_scale_lbl.text = "%d%%" % roundi(_room_scale * 100.0)
+	if _furn_scale_lbl != null:
+		_furn_scale_lbl.text = "%d%%" % roundi(_furniture_scale * 100.0)
 
 
 # --- Commands & placement -------------------------------------------------
@@ -447,6 +808,7 @@ func _add_item(a: Dictionary, verb: String) -> String:
 
 	var node := FurnitureLibrary.build(item)
 	_apply_scale(node, a.get("scale", null))
+	node.scale *= _furniture_scale
 	add_child(node)
 	_place_node(node, wall, slot, a)
 	_placed.append({"item": item, "label": label, "node": node, "wall": wall, "slot": slot, "room": a.get("room", null)})
@@ -474,6 +836,7 @@ func _on_model_loaded(result: Dictionary) -> void:
 		node = FurnitureLibrary.build(item)
 		_apply_scale(node, a.get("scale", null))
 		suffix = "  (couldn't load the model: %s — used a %s instead)" % [str(result.get("error", "error")), item]
+	node.scale *= _furniture_scale
 	add_child(node)
 	_place_node(node, wall, slot, a)
 	_placed.append({"item": item, "label": label, "node": node, "wall": wall, "slot": slot, "room": a.get("room", null)})
@@ -511,7 +874,7 @@ func _place_node(node: Node3D, wall: String, slot: String, a: Dictionary) -> voi
 		_place_in_room(node, r, wall, slot, y_rot)
 		return
 
-	var half := ROOM_SIZE * 0.5
+	var half := _room_size * 0.5
 	var ext := _rotated_half_extents(node, y_rot)   # Vector2(half_x, half_z) after rotation
 	var s := _slot_sign(slot) * SLOT_OFFSET
 	var pos: Vector3
@@ -545,8 +908,8 @@ func _rotated_half_extents(node: Node3D, y_rot_deg: float) -> Vector2:
 
 func _clamp_pos(pos: Vector3, node: Node3D, y_rot_deg: float) -> Vector3:
 	# Keep items inside the plan footprint when one is loaded, else the square room.
-	var halfx := ROOM_SIZE * 0.5
-	var halfz := ROOM_SIZE * 0.5
+	var halfx := _room_size * 0.5
+	var halfz := _room_size * 0.5
 	if not _plan.is_empty():
 		halfx = float(_plan["world_w"]) * 0.5
 		halfz = float(_plan["world_h"]) * 0.5
@@ -611,154 +974,181 @@ func _build_ui() -> void:
 	add_child(layer)
 	var theme := _build_theme()   # applied to the top-level Controls; children inherit
 
-	# Top-left header card: title + live status, on dark glass so it reads over any
-	# camera image.
-	var tpanel := PanelContainer.new()
-	tpanel.theme = theme
-	tpanel.set_anchors_preset(Control.PRESET_TOP_LEFT)
-	tpanel.position = Vector2(16, 16)
-	layer.add_child(tpanel)
-	var tbox := VBoxContainer.new()
-	tbox.add_theme_constant_override("separation", 3)
-	var tm := _padded(14, 11)
-	tm.add_child(tbox)
-	tpanel.add_child(tm)
-	var title := Label.new()
-	title.text = "✦  VR Room Designer"
-	title.add_theme_color_override("font_color", UI_ACCENT)
-	title.add_theme_font_size_override("font_size", 17)
-	tbox.add_child(title)
+	# ---- Floating control window (ImGui-style): a draggable glass panel whose
+	# sections fold away, so the view stays uncluttered. -----------------------
+	_ui_panel = PanelContainer.new()
+	_ui_panel.theme = theme
+	_ui_panel.add_theme_stylebox_override("panel", _window_style())
+	_ui_panel.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	_ui_panel.position = Vector2(18, 18)
+	_ui_panel.custom_minimum_size = Vector2(382, 0)
+	layer.add_child(_ui_panel)
+
+	var col := VBoxContainer.new()
+	col.add_theme_constant_override("separation", 0)
+	_ui_panel.add_child(col)
+
+	# Title bar (drag handle) + a gradient accent rule beneath it.
+	col.add_child(_build_titlebar())
+	col.add_child(_accent_bar())
+
+	# Everything under the title bar — hidden when the whole window is collapsed.
+	_ui_body = VBoxContainer.new()
+	_ui_body.add_theme_constant_override("separation", 0)
+	col.add_child(_ui_body)
+
+	# Status + feedback, always visible while the body is open.
+	var headm := _padded(16, 11)
+	var headv := VBoxContainer.new()
+	headv.add_theme_constant_override("separation", 5)
+	headm.add_child(headv)
+	_ui_body.add_child(headm)
 	_status = Label.new()
 	_status.text = "Starting camera…"
 	_status.add_theme_color_override("font_color", UI_TEXT_MUTED)
-	_status.add_theme_font_size_override("font_size", 12)
-	tbox.add_child(_status)
-
-	# Bottom bar: explicitly sized and anchored to the bottom edge. (A container
-	# anchored BOTTOM_WIDE has zero height, which collapses its children.)
-	var bar := PanelContainer.new()
-	bar.theme = theme
-	bar.anchor_left = 0.0
-	bar.anchor_right = 1.0
-	bar.anchor_top = 1.0
-	bar.anchor_bottom = 1.0
-	bar.offset_left = 16
-	bar.offset_right = -16
-	bar.offset_bottom = -16
-	bar.offset_top = 0            # height comes from the content, growing upward
-	bar.grow_vertical = Control.GROW_DIRECTION_BEGIN
-	layer.add_child(bar)
-
-	var margin := _padded(16, 13)
-	bar.add_child(margin)
-
-	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 10)
-	margin.add_child(vb)
-
+	_status.add_theme_font_size_override("font_size", 11)
+	headv.add_child(_status)
 	_feedback = Label.new()
-	_feedback.text = "Type a request below, or tap a piece to drop it in.  ·  Click an item in the room to fine-tune it."
+	_feedback.text = "Type a request, tap a piece, or add a door — then hit Walk to step inside."
 	_feedback.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_feedback.add_theme_font_size_override("font_size", 15)
-	vb.add_child(_feedback)
+	_feedback.add_theme_font_size_override("font_size", 13)
+	headv.add_child(_feedback)
 
-	var hr := HSeparator.new()
-	vb.add_child(hr)
+	# Collapsible sections live here.
+	_ui_sections = VBoxContainer.new()
+	_ui_sections.add_theme_constant_override("separation", 0)
+	_ui_body.add_child(_ui_sections)
 
-	# Row 1 — quick-add buttons for the six built-in items (instant, no LLM).
-	var quick := HBoxContainer.new()
-	quick.add_theme_constant_override("separation", 7)
-	vb.add_child(quick)
-	quick.add_child(_mini_label("ADD"))
+	# VIEW — orbit / first-person toggle.
+	var sv := _section("View", true)
+	var view_row := HBoxContainer.new()
+	view_row.add_theme_constant_override("separation", 6)
+	sv.add_child(view_row)
+	var vg := ButtonGroup.new()
+	_orbit_btn = _seg_btn("◳  Orbit", vg)
+	_orbit_btn.button_pressed = true
+	_orbit_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_orbit_btn.pressed.connect(_set_mode.bind(ViewMode.ORBIT))
+	view_row.add_child(_orbit_btn)
+	_walk_btn = _seg_btn("⬔  Walk", vg)
+	_walk_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_walk_btn.tooltip_text = "Step inside: W A S D to move, mouse to look, Esc to come back. (or press F / Tab)"
+	_walk_btn.pressed.connect(_set_mode.bind(ViewMode.WALK))
+	view_row.add_child(_walk_btn)
+
+	# SCALE — resize the room shell and all furniture independently.
+	var ss := _section("Scale", true)
+	var room_row := HBoxContainer.new()
+	room_row.add_theme_constant_override("separation", 6)
+	ss.add_child(room_row)
+	var rlab := _mini_label("Room")
+	rlab.custom_minimum_size = Vector2(70, 0)
+	room_row.add_child(rlab)
+	var r_minus := _tool_btn("－")
+	r_minus.pressed.connect(_nudge_room_scale.bind(-SCALE_NUDGE))
+	room_row.add_child(r_minus)
+	_room_scale_lbl = _value_label()
+	room_row.add_child(_room_scale_lbl)
+	var r_plus := _tool_btn("＋")
+	r_plus.pressed.connect(_nudge_room_scale.bind(SCALE_NUDGE))
+	room_row.add_child(r_plus)
+
+	var furn_row := HBoxContainer.new()
+	furn_row.add_theme_constant_override("separation", 6)
+	ss.add_child(furn_row)
+	var flab := _mini_label("Furniture")
+	flab.custom_minimum_size = Vector2(70, 0)
+	furn_row.add_child(flab)
+	var f_minus := _tool_btn("－")
+	f_minus.pressed.connect(_nudge_furniture_scale.bind(-SCALE_NUDGE))
+	furn_row.add_child(f_minus)
+	_furn_scale_lbl = _value_label()
+	furn_row.add_child(_furn_scale_lbl)
+	var f_plus := _tool_btn("＋")
+	f_plus.pressed.connect(_nudge_furniture_scale.bind(SCALE_NUDGE))
+	furn_row.add_child(f_plus)
+	_update_scale_labels()
+
+	# ADD — quick-add the six built-in items (instant, no LLM).
+	var sa := _section("Add furniture", true)
+	var flow := _flow()
+	sa.add_child(flow)
 	for item in FurnitureLibrary.ITEMS:
-		var b := Button.new()
-		b.text = item.capitalize()
-		b.focus_mode = Control.FOCUS_NONE
-		b.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+		var b := _tool_btn(item.capitalize())
 		b.pressed.connect(_quick_add.bind(item))
-		quick.add_child(b)
-		_controls.append(b)
+		flow.add_child(b)
 
-	# Row 2 — free-text command + Send.
-	var cmd := HBoxContainer.new()
-	cmd.add_theme_constant_override("separation", 8)
-	vb.add_child(cmd)
+	# COMMAND — free-text request + Send.
+	var scd := _section("Command", true)
 	_input = LineEdit.new()
-	_input.placeholder_text = "Describe what you want — e.g. \"a big bookshelf on the east wall\" — then press Enter"
-	_input.custom_minimum_size = Vector2(0, 40)
+	_input.placeholder_text = "e.g. \"a big bookshelf on the east wall\" — then Enter"
+	_input.custom_minimum_size = Vector2(0, 36)
 	_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_input.text_submitted.connect(_on_command)
-	cmd.add_child(_input)
+	scd.add_child(_input)
 	_controls.append(_input)
 	_send_btn = Button.new()
 	_send_btn.text = "Send  ⏎"
 	_send_btn.focus_mode = Control.FOCUS_NONE
 	_send_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
-	_send_btn.custom_minimum_size = Vector2(96, 0)
+	_send_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_make_primary(_send_btn)
 	_send_btn.pressed.connect(func(): _on_command(_input.text))
-	cmd.add_child(_send_btn)
+	scd.add_child(_send_btn)
 	_controls.append(_send_btn)
 
-	# Row 3 — upload an image for a wall, or a floor plan.
-	var tools := HBoxContainer.new()
-	tools.add_theme_constant_override("separation", 7)
-	vb.add_child(tools)
-	tools.add_child(_mini_label("PHOTO"))
-	_photo_wall_btn = OptionButton.new()
-	_photo_wall_btn.focus_mode = Control.FOCUS_NONE
-	_photo_wall_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
-	_photo_wall_btn.add_item("Back wall")     # north
-	_photo_wall_btn.add_item("Left wall")      # west
-	_photo_wall_btn.add_item("Right wall")     # east
-	_photo_wall_btn.add_item("Front wall")     # south
-	tools.add_child(_photo_wall_btn)
-	_controls.append(_photo_wall_btn)
-	var photo_btn := Button.new()
-	photo_btn.text = "Upload image…"
-	photo_btn.focus_mode = Control.FOCUS_NONE
-	photo_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	# DOORS — carve a doorway into the default room.
+	var sd := _section("Doors", false)
+	var dflow := _flow()
+	sd.add_child(dflow)
+	_door_wall_btn = _opt_btn(["Back wall", "Left wall", "Right wall", "Front wall"])
+	dflow.add_child(_door_wall_btn)
+	_door_slot_btn = _opt_btn(["Left", "Centre", "Right"])
+	_door_slot_btn.select(1)
+	dflow.add_child(_door_slot_btn)
+	var add_door := _tool_btn("＋  Add")
+	add_door.pressed.connect(_on_add_door)
+	dflow.add_child(add_door)
+	var del_door := _tool_btn("－  Remove")
+	del_door.pressed.connect(_on_remove_door)
+	dflow.add_child(del_door)
+
+	# WALL PHOTO — hang an uploaded image on a wall.
+	var sp := _section("Wall photo", false)
+	var pflow := _flow()
+	sp.add_child(pflow)
+	_photo_wall_btn = _opt_btn(["Back wall", "Left wall", "Right wall", "Front wall"])
+	pflow.add_child(_photo_wall_btn)
+	var photo_btn := _tool_btn("Upload image…")
 	photo_btn.pressed.connect(_open_photo_dialog)
-	tools.add_child(photo_btn)
-	_controls.append(photo_btn)
+	pflow.add_child(photo_btn)
 
-	tools.add_child(_spacer())
-	tools.add_child(_mini_label("PLAN"))
-	var plan_btn := Button.new()
-	plan_btn.text = "Load floor plan…"
-	plan_btn.focus_mode = Control.FOCUS_NONE
-	plan_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	# FLOOR PLAN — build rooms from a top-down plan image.
+	var sfp := _section("Floor plan", false)
+	var plan_btn := _tool_btn("Load floor plan…")
 	plan_btn.pressed.connect(_open_plan_dialog)
-	tools.add_child(plan_btn)
-	_controls.append(plan_btn)
+	sfp.add_child(plan_btn)
 
-	# Row 4 — turn a single image into a 3D model (local TripoSR service).
-	var make3d := HBoxContainer.new()
-	make3d.add_theme_constant_override("separation", 7)
-	vb.add_child(make3d)
-	make3d.add_child(_mini_label("IMAGE → 3D   fit as"))
-	_make3d_fit_btn = OptionButton.new()
-	_make3d_fit_btn.focus_mode = Control.FOCUS_NONE
-	_make3d_fit_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	# IMAGE → 3D — generate a model from a single photo (local TripoSR).
+	var si := _section("Image → 3D", false)
+	var iflow := _flow()
+	si.add_child(iflow)
+	iflow.add_child(_mini_label("fit as"))
+	_make3d_fit_btn = _opt_btn([])
 	for item in FurnitureLibrary.ITEMS:
 		_make3d_fit_btn.add_item(item.capitalize())
-	make3d.add_child(_make3d_fit_btn)
-	_controls.append(_make3d_fit_btn)
+	iflow.add_child(_make3d_fit_btn)
 	_make3d_auto = CheckBox.new()
-	_make3d_auto.text = "auto-detect"
+	_make3d_auto.text = "auto"
 	_make3d_auto.button_pressed = true
 	_make3d_auto.focus_mode = Control.FOCUS_NONE
 	_make3d_auto.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	_make3d_auto.tooltip_text = "Let the local vision model identify the furniture and set the fit type."
-	make3d.add_child(_make3d_auto)
+	iflow.add_child(_make3d_auto)
 	_controls.append(_make3d_auto)
-	var make3d_btn := Button.new()
-	make3d_btn.text = "Generate from image…"
-	make3d_btn.focus_mode = Control.FOCUS_NONE
-	make3d_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	var make3d_btn := _tool_btn("Generate…")
 	make3d_btn.pressed.connect(_open_make3d_dialog)
-	make3d.add_child(make3d_btn)
-	_controls.append(make3d_btn)
+	iflow.add_child(make3d_btn)
 
 	_file_dialog = _make_image_dialog("Choose an image for the wall")
 	_file_dialog.file_selected.connect(_on_photo_chosen)
@@ -780,14 +1170,14 @@ func _build_ui() -> void:
 	gpanel.anchor_top = 0.0
 	gpanel.anchor_bottom = 0.0
 	gpanel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
-	gpanel.offset_right = -16
-	gpanel.offset_top = 16
+	gpanel.offset_right = -14
+	gpanel.offset_top = 14
 	gpanel.visible = false
 	layer.add_child(gpanel)
 	_gimbal_panel = gpanel
 	var grow := HBoxContainer.new()
-	grow.add_theme_constant_override("separation", 7)
-	var gm := _padded(12, 9)
+	grow.add_theme_constant_override("separation", 6)
+	var gm := _padded(11, 8)
 	gm.add_child(grow)
 	gpanel.add_child(gm)
 	grow.add_child(_mini_label("ORIENT"))
@@ -801,6 +1191,210 @@ func _build_ui() -> void:
 	grow.add_child(_gimbal_btn)
 
 	_input.grab_focus()
+
+
+## A standard bar button that doesn't steal keyboard focus and is tracked so it can
+## be disabled while the LLM is thinking.
+func _tool_btn(txt: String) -> Button:
+	var b := Button.new()
+	b.text = txt
+	b.focus_mode = Control.FOCUS_NONE
+	b.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_controls.append(b)
+	return b
+
+
+## An OptionButton pre-filled with `items`, styled like the other controls.
+func _opt_btn(items: Array) -> OptionButton:
+	var o := OptionButton.new()
+	o.focus_mode = Control.FOCUS_NONE
+	o.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	for it in items:
+		o.add_item(str(it))
+	_controls.append(o)
+	return o
+
+
+## A segmented toggle button (part of a ButtonGroup) for the view switch.
+func _seg_btn(txt: String, group: ButtonGroup) -> Button:
+	var b := Button.new()
+	b.text = txt
+	b.toggle_mode = true
+	b.button_group = group
+	b.focus_mode = Control.FOCUS_NONE
+	b.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	return b
+
+
+## A centred, accent-coloured value readout (e.g. "120%") for the scale steppers.
+func _value_label() -> Label:
+	var l := Label.new()
+	l.custom_minimum_size = Vector2(56, 0)
+	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	l.add_theme_color_override("font_color", UI_ACCENT)
+	l.add_theme_font_size_override("font_size", 13)
+	return l
+
+
+## A wrapping row so controls reflow within the fixed-width window.
+func _flow() -> HFlowContainer:
+	var f := HFlowContainer.new()
+	f.add_theme_constant_override("h_separation", 6)
+	f.add_theme_constant_override("v_separation", 6)
+	return f
+
+
+# --- Collapsible window chrome --------------------------------------------
+
+## The draggable title bar: logo + name on the left, a collapse chevron on the
+## right. Dragging anywhere on the bar moves the whole window.
+func _build_titlebar() -> Control:
+	var mc := MarginContainer.new()
+	mc.add_theme_constant_override("margin_left", 16)
+	mc.add_theme_constant_override("margin_right", 10)
+	mc.add_theme_constant_override("margin_top", 12)
+	mc.add_theme_constant_override("margin_bottom", 11)
+	mc.mouse_filter = Control.MOUSE_FILTER_STOP
+	mc.mouse_default_cursor_shape = Control.CURSOR_MOVE
+	mc.gui_input.connect(_on_titlebar_input)
+	var h := HBoxContainer.new()
+	h.add_theme_constant_override("separation", 8)
+	h.mouse_filter = Control.MOUSE_FILTER_IGNORE   # let drags fall through to the bar
+	mc.add_child(h)
+	var title := Label.new()
+	title.text = "✦  VR Room Designer"
+	title.add_theme_color_override("font_color", UI_ACCENT)
+	title.add_theme_font_size_override("font_size", 15)
+	title.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	h.add_child(title)
+	_ui_collapse_btn = Button.new()
+	_ui_collapse_btn.text = CARET_OPEN
+	_ui_collapse_btn.focus_mode = Control.FOCUS_NONE
+	_ui_collapse_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_ui_collapse_btn.tooltip_text = "Collapse / expand the panel"
+	_ui_collapse_btn.add_theme_stylebox_override("normal", _header_style(Color(0, 0, 0, 0)))
+	_ui_collapse_btn.add_theme_stylebox_override("hover", _header_style(UI_HEADER_HOVER))
+	_ui_collapse_btn.add_theme_stylebox_override("pressed", _header_style(UI_HEADER_HOVER))
+	_ui_collapse_btn.add_theme_color_override("font_color", UI_TEXT_MUTED)
+	_ui_collapse_btn.add_theme_color_override("font_hover_color", UI_ACCENT)
+	_ui_collapse_btn.pressed.connect(_toggle_window)
+	h.add_child(_ui_collapse_btn)
+	return mc
+
+
+func _on_titlebar_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+		_ui_drag = event.pressed
+		if event.pressed:
+			_ui_drag_off = _ui_panel.position - _ui_panel.get_global_mouse_position()
+	elif event is InputEventMouseMotion and _ui_drag:
+		var vp := get_viewport().get_visible_rect().size
+		var p := _ui_panel.get_global_mouse_position() + _ui_drag_off
+		p.x = clampf(p.x, 0.0, maxf(0.0, vp.x - _ui_panel.size.x))
+		p.y = clampf(p.y, 0.0, maxf(0.0, vp.y - 48.0))
+		_ui_panel.position = p
+
+
+func _toggle_window() -> void:
+	_ui_collapsed = not _ui_collapsed
+	_ui_body.visible = not _ui_collapsed
+	_ui_collapse_btn.text = CARET_SHUT if _ui_collapsed else CARET_OPEN
+	if not _ui_collapsed:
+		_fade_in(_ui_body)
+
+
+## A 2px gradient rule (cyan → violet) under the title bar.
+func _accent_bar() -> Control:
+	var grad := Gradient.new()
+	grad.set_color(0, UI_ACCENT)
+	grad.set_color(1, UI_ACCENT2)
+	var gt := GradientTexture2D.new()
+	gt.gradient = grad
+	gt.width = 256
+	gt.height = 2
+	var tr := TextureRect.new()
+	tr.texture = gt
+	tr.custom_minimum_size = Vector2(0, 2)
+	tr.stretch_mode = TextureRect.STRETCH_SCALE
+	tr.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	tr.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	return tr
+
+
+## Build one collapsible section (header button + indented body) and return the
+## inner VBox the caller fills with controls.
+func _section(tag: String, open: bool) -> VBoxContainer:
+	var sec := VBoxContainer.new()
+	sec.add_theme_constant_override("separation", 0)
+	_ui_sections.add_child(sec)
+
+	var header := Button.new()
+	header.text = (CARET_OPEN if open else CARET_SHUT) + "   " + tag.to_upper()
+	header.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	header.focus_mode = Control.FOCUS_NONE
+	header.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	header.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	header.add_theme_stylebox_override("normal", _header_style(Color(0, 0, 0, 0)))
+	header.add_theme_stylebox_override("hover", _header_style(UI_HEADER_HOVER))
+	header.add_theme_stylebox_override("pressed", _header_style(UI_HEADER_HOVER))
+	header.add_theme_color_override("font_color", UI_TEXT_MUTED)
+	header.add_theme_color_override("font_hover_color", UI_TEXT)
+	header.add_theme_font_size_override("font_size", 11)
+	sec.add_child(header)
+
+	var body := MarginContainer.new()
+	body.add_theme_constant_override("margin_left", 17)
+	body.add_theme_constant_override("margin_right", 16)
+	body.add_theme_constant_override("margin_top", 1)
+	body.add_theme_constant_override("margin_bottom", 11)
+	var inner := VBoxContainer.new()
+	inner.add_theme_constant_override("separation", 7)
+	body.add_child(inner)
+	sec.add_child(body)
+	body.visible = open
+
+	header.pressed.connect(_toggle_section.bind(header, body, tag))
+	return inner
+
+
+func _toggle_section(header: Button, body: Control, tag: String) -> void:
+	var now := not body.visible
+	body.visible = now
+	header.text = (CARET_OPEN if now else CARET_SHUT) + "   " + tag.to_upper()
+	if now:
+		_fade_in(body)
+
+
+func _fade_in(node: CanvasItem) -> void:
+	node.modulate.a = 0.0
+	var tw := create_tween()
+	tw.tween_property(node, "modulate:a", 1.0, 0.16).set_trans(Tween.TRANS_SINE)
+
+
+## The frosted-glass window background: rounded, bordered, with a soft drop shadow.
+func _window_style() -> StyleBoxFlat:
+	var s := StyleBoxFlat.new()
+	s.bg_color = UI_PANEL
+	s.set_corner_radius_all(16)
+	s.border_color = UI_BORDER
+	s.set_border_width_all(1)
+	s.shadow_color = Color(0, 0, 0, 0.5)
+	s.shadow_size = 22
+	s.shadow_offset = Vector2(0, 8)
+	return s
+
+
+## A flat rounded background for a section header (transparent when not hovered).
+func _header_style(bg: Color) -> StyleBoxFlat:
+	var s := StyleBoxFlat.new()
+	s.bg_color = bg
+	s.set_corner_radius_all(7)
+	s.content_margin_left = 14
+	s.content_margin_right = 12
+	s.content_margin_top = 8
+	s.content_margin_bottom = 8
+	return s
 
 
 func _make_image_dialog(title: String) -> FileDialog:
@@ -819,12 +1413,12 @@ func _make_image_dialog(title: String) -> FileDialog:
 ## hover/press states, a focus-glow text field, and one accent colour.
 func _build_theme() -> Theme:
 	var t := Theme.new()
-	t.default_font_size = 14
+	t.default_font_size = 13
 
-	var btn := _sb(UI_BTN, 8, UI_BORDER, 1, 13, 7)
-	var btn_hover := _sb(UI_BTN_HOVER, 8, UI_ACCENT, 1, 13, 7)
-	var btn_press := _sb(UI_ACCENT_PRESS, 8, UI_ACCENT_PRESS, 1, 13, 7)
-	var btn_dis := _sb(Color(0.13, 0.14, 0.18, 0.55), 8, UI_BORDER, 1, 13, 7)
+	var btn := _sb(UI_BTN, 9, UI_BORDER, 1, 12, 7)
+	var btn_hover := _sb(UI_BTN_HOVER, 9, UI_ACCENT, 1, 12, 7)
+	var btn_press := _sb(UI_ACCENT_PRESS, 9, UI_ACCENT_PRESS, 1, 12, 7)
+	var btn_dis := _sb(Color(0.13, 0.14, 0.18, 0.55), 9, UI_BORDER, 1, 12, 7)
 	for ty in ["Button", "OptionButton"]:
 		t.set_stylebox("normal", ty, btn)
 		t.set_stylebox("hover", ty, btn_hover)
@@ -836,22 +1430,28 @@ func _build_theme() -> Theme:
 		t.set_color("font_pressed_color", ty, UI_INK)
 		t.set_color("font_hover_pressed_color", ty, UI_INK)
 		t.set_color("font_disabled_color", ty, UI_TEXT_MUTED)
-		t.set_font_size("font_size", ty, 14)
+		t.set_font_size("font_size", ty, 13)
 
-	var field := _sb(UI_FIELD, 8, UI_BORDER, 1, 13, 9)
-	var field_focus := _sb(UI_FIELD, 8, UI_ACCENT, 2, 13, 9)
+	var field := _sb(UI_FIELD, 9, UI_BORDER, 1, 12, 9)
+	var field_focus := _sb(UI_FIELD, 9, UI_ACCENT, 2, 12, 9)
 	t.set_stylebox("normal", "LineEdit", field)
 	t.set_stylebox("focus", "LineEdit", field_focus)
-	t.set_stylebox("read_only", "LineEdit", _sb(Color(0.10, 0.11, 0.15, 0.6), 8, UI_BORDER, 1, 13, 9))
+	t.set_stylebox("read_only", "LineEdit", _sb(Color(0.10, 0.11, 0.15, 0.6), 9, UI_BORDER, 1, 12, 9))
 	t.set_color("font_color", "LineEdit", UI_TEXT)
 	t.set_color("font_uneditable_color", "LineEdit", UI_TEXT_MUTED)
 	t.set_color("font_placeholder_color", "LineEdit", Color(UI_TEXT_MUTED.r, UI_TEXT_MUTED.g, UI_TEXT_MUTED.b, 0.65))
 	t.set_color("caret_color", "LineEdit", UI_ACCENT)
 	t.set_color("selection_color", "LineEdit", Color(UI_ACCENT.r, UI_ACCENT.g, UI_ACCENT.b, 0.35))
-	t.set_font_size("font_size", "LineEdit", 14)
+	t.set_font_size("font_size", "LineEdit", 13)
 
 	t.set_color("font_color", "Label", UI_TEXT)
-	t.set_font_size("font_size", "Label", 14)
+	t.set_font_size("font_size", "Label", 13)
+
+	# CheckBox: readable label, no focus box.
+	t.set_color("font_color", "CheckBox", UI_TEXT)
+	t.set_color("font_hover_color", "CheckBox", Color.WHITE)
+	t.set_font_size("font_size", "CheckBox", 13)
+	t.set_stylebox("focus", "CheckBox", StyleBoxEmpty.new())
 
 	t.set_stylebox("panel", "PanelContainer", _card_style())
 
@@ -864,7 +1464,11 @@ func _build_theme() -> Theme:
 
 ## A dark, slightly translucent rounded card behind the overlay text.
 func _card_style() -> StyleBoxFlat:
-	return _sb(UI_CARD, 14, UI_BORDER, 1, 0, 0)
+	var s := _sb(UI_CARD, 14, UI_BORDER, 1, 0, 0)
+	s.shadow_color = Color(0, 0, 0, 0.4)
+	s.shadow_size = 16
+	s.shadow_offset = Vector2(0, 6)
+	return s
 
 
 ## Build a flat rounded stylebox: background, corner radius, border, content padding.
@@ -881,15 +1485,22 @@ func _sb(bg: Color, radius: int, border: Color, border_w: int, pad_h: int, pad_v
 	return s
 
 
-## Give a button the solid accent "primary" look.
+## Give a button the solid accent "primary" look, with a soft accent glow.
 func _make_primary(b: Button) -> void:
-	b.add_theme_stylebox_override("normal", _sb(UI_ACCENT, 8, UI_ACCENT, 1, 16, 7))
-	b.add_theme_stylebox_override("hover", _sb(UI_ACCENT_HOVER, 8, UI_ACCENT_HOVER, 1, 16, 7))
-	b.add_theme_stylebox_override("pressed", _sb(UI_ACCENT_PRESS, 8, UI_ACCENT_PRESS, 1, 16, 7))
-	b.add_theme_stylebox_override("disabled", _sb(Color(UI_ACCENT.r, UI_ACCENT.g, UI_ACCENT.b, 0.35), 8, UI_BORDER, 1, 16, 7))
+	b.add_theme_stylebox_override("normal", _primary_sb(UI_ACCENT, 11))
+	b.add_theme_stylebox_override("hover", _primary_sb(UI_ACCENT_HOVER, 15))
+	b.add_theme_stylebox_override("pressed", _primary_sb(UI_ACCENT_PRESS, 6))
+	b.add_theme_stylebox_override("disabled", _sb(Color(UI_ACCENT.r, UI_ACCENT.g, UI_ACCENT.b, 0.30), 9, UI_BORDER, 1, 16, 8))
 	b.add_theme_color_override("font_color", UI_INK)
 	b.add_theme_color_override("font_hover_color", UI_INK)
 	b.add_theme_color_override("font_pressed_color", UI_INK)
+
+
+func _primary_sb(col: Color, glow: int) -> StyleBoxFlat:
+	var s := _sb(col, 9, col, 1, 16, 8)
+	s.shadow_color = Color(UI_ACCENT.r, UI_ACCENT.g, UI_ACCENT.b, 0.5)
+	s.shadow_size = glow
+	return s
 
 
 ## A small muted section tag (e.g. "ADD"), vertically centred in its row.
@@ -1012,8 +1623,8 @@ func _add_wall_photo(path: String, wall: String) -> void:
 	# that's the plan's footprint (walls one analysis-cell thick); otherwise it's the
 	# default square room (walls 0.04 m thick). Keep the photo's whole height below
 	# the wall it hangs on.
-	var halfx := ROOM_SIZE * 0.5
-	var halfz := ROOM_SIZE * 0.5
+	var halfx := _room_size * 0.5
+	var halfz := _room_size * 0.5
 	var inset_x := 0.02 + PHOTO_GAP          # default wall half-thickness + clearance
 	var inset_z := inset_x
 	var wall_top := WALL_HEIGHT
@@ -1181,14 +1792,20 @@ func _build_floor_plan(plan: Dictionary) -> void:
 	_clear_furniture()
 
 	_plan_root.add_child(_build_plan_floor_mesh(plan))
-	_plan_root.add_child(_build_plan_walls(plan))
+	_plan_walls_holder = _build_plan_walls(plan)
+	_plan_root.add_child(_plan_walls_holder)
 	for r in _rooms:
 		_add_room_label(r)
 
-	# Pull the camera back and tilt it down so the whole plan reads at a glance.
+	# A loaded plan is read from above, so drop back to the overview.
+	if _mode == ViewMode.WALK:
+		_set_mode(ViewMode.ORBIT)
+
+	# Pull the camera back and tilt it steeply down so the opaque walls don't hide the
+	# rooms from the overview (orbit to see them from the side; Walk to step inside).
 	_target = Vector3(0.0, 0.3, 0.0)
-	_distance = clampf(maxf(plan["world_w"], plan["world_h"]) * 1.3, 4.0, 14.0)
-	_pitch = 0.95
+	_distance = clampf(maxf(plan["world_w"], plan["world_h"]) * 1.45, 4.0, 20.0)
+	_pitch = 1.2
 	_update_camera_transform()
 
 	var letters: Array = []
@@ -1206,11 +1823,12 @@ func _clear_furniture() -> void:
 	_placed.clear()
 
 
-## Flat coloured floor built one quad per cell, using the SAME cell->world mapping as
-## the walls (and as furniture placement), so the colours, the walls and the items
-## can never drift out of alignment. Rooms get their colour, walls a dark strip,
-## outside is skipped. Vertex colours avoid any texture/UV-orientation guesswork.
-func _build_plan_floor_mesh(plan: Dictionary) -> MeshInstance3D:
+## Normalised, colour-coded floor. Each room gets its OWN floor mesh, built from the
+## cells that belong to it (so overlapping room bounding-boxes can't paint over one
+## another), with a solid, unshaded material in a bold version of the room's colour —
+## so every room reads as a clearly distinct colour from above. A neutral base slab
+## fills the wall cells and the gaps between rooms.
+func _build_plan_floor_mesh(plan: Dictionary) -> Node3D:
 	var gw: int = plan["gw"]
 	var gh: int = plan["gh"]
 	var mpp: float = plan["mpp"]
@@ -1218,34 +1836,63 @@ func _build_plan_floor_mesh(plan: Dictionary) -> MeshInstance3D:
 	var hw := gw * 0.5
 	var hh := gh * 0.5
 
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	for y in gh:
-		for x in gw:
-			var v := state[y * gw + x]
-			var col: Color
-			if v == FloorPlan.WALL:
-				col = Color(0.12, 0.12, 0.16, 0.9)
-			elif v < 1:
-				continue   # outside the building — leave the camera backdrop showing
-			else:
-				var rc: Color = _rooms[v - 1]["color"]
-				col = Color(rc.r, rc.g, rc.b, 0.5)
-			var x0 := (x - hw) * mpp
-			var x1 := (x + 1 - hw) * mpp
-			var z0 := (y - hh) * mpp
-			var z1 := (y + 1 - hh) * mpp
-			_floor_quad(st, col, x0, x1, z0, z1, 0.012)
+	var holder := Node3D.new()
+	holder.name = "PlanFloor"
 
+	# Continuous base slab under the whole footprint.
+	var minx := INF
+	var minz := INF
+	var maxx := -INF
+	var maxz := -INF
+	for r in _rooms:
+		var b: Rect2 = r["bounds_m"]
+		minx = minf(minx, b.position.x)
+		minz = minf(minz, b.position.y)
+		maxx = maxf(maxx, b.position.x + b.size.x)
+		maxz = maxf(maxz, b.position.y + b.size.y)
+	if minx <= maxx:
+		var pad := 0.16
+		var base := SurfaceTool.new()
+		base.begin(Mesh.PRIMITIVE_TRIANGLES)
+		_floor_quad(base, Color.WHITE, minx - pad, maxx + pad, minz - pad, maxz + pad, 0.006)
+		_add_floor_surface(holder, base, Color(0.12, 0.13, 0.16), false)
+
+	# One floor mesh per room, in that room's bold colour.
+	for ri in range(_rooms.size()):
+		var rc: Color = _rooms[ri]["color"]
+		var col := Color.from_hsv(rc.h, 0.70, 0.88)
+		var st := SurfaceTool.new()
+		st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		var cells := 0
+		for y in gh:
+			for x in gw:
+				if state[y * gw + x] != ri + 1:
+					continue
+				var x0 := (x - hw) * mpp
+				var x1 := (x + 1 - hw) * mpp
+				var z0 := (y - hh) * mpp
+				var z1 := (y + 1 - hh) * mpp
+				_floor_quad(st, Color.WHITE, x0, x1, z0, z1, 0.014)
+				cells += 1
+		if cells > 0:
+			_add_floor_surface(holder, st, col, true)
+
+	return holder
+
+
+## Commit a SurfaceTool floor surface into `holder` with a solid unshaded material.
+func _add_floor_surface(holder: Node, st: SurfaceTool, col: Color, strong: bool) -> void:
 	var mi := MeshInstance3D.new()
 	mi.mesh = st.commit()
 	var m := StandardMaterial3D.new()
-	m.vertex_color_use_as_albedo = true
-	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.albedo_color = col
 	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	m.cull_mode = BaseMaterial3D.CULL_DISABLED
+	m.cull_mode = BaseMaterial3D.CULL_DISABLED   # the floor quads face down; show both sides
 	mi.material_override = m
-	return mi
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	holder.add_child(mi)
+	if strong:
+		_plan_floor_mat = m
 
 
 func _floor_quad(st: SurfaceTool, col: Color, x0: float, x1: float, z0: float, z1: float, y: float) -> void:
@@ -1256,45 +1903,43 @@ func _floor_quad(st: SurfaceTool, col: Color, x0: float, x1: float, z0: float, z
 		st.add_vertex(v)
 
 
-## Extrude the wall cells into low 3D walls as one mesh (only exposed faces, so the
-## geometry stays light), short enough not to block the orbiting camera.
-func _build_plan_walls(plan: Dictionary) -> MeshInstance3D:
-	var gw: int = plan["gw"]
-	var gh: int = plan["gh"]
-	var mpp: float = plan["mpp"]
-	var state: PackedInt32Array = plan["state"]
-	var hw := gw * 0.5
-	var hh := gh * 0.5
-	var height := FloorPlan.WALL_HEIGHT
+## Uniform, opaque walls built around each detected room's rectangle (from the room
+## BOUNDS, not the raw wall pixels), so every wall is the same thickness and each
+## room comes out as a clean solid box — rather than the jagged, pixel-exact outline
+## traced straight from the image.
+func _build_plan_walls(_plan_unused: Dictionary) -> Node3D:
+	var holder := Node3D.new()
+	holder.name = "PlanWalls"
+	var h := FloorPlan.WALL_HEIGHT
+	var t := 0.12                      # uniform wall thickness, in metres
+	_plan_wall_mat = _wall_material()  # opaque, shared by every segment
+	for r in _rooms:
+		var b: Rect2 = r["bounds_m"]
+		var x0 := b.position.x
+		var z0 := b.position.y
+		var x1 := b.position.x + b.size.x
+		var z1 := b.position.y + b.size.y
+		var cx := (x0 + x1) * 0.5
+		var cz := (z0 + z1) * 0.5
+		var lx := (x1 - x0) + t         # overrun the corners so they close cleanly
+		var lz := (z1 - z0) + t
+		_plan_wall(holder, Vector3(cx, h * 0.5, z0), Vector3(lx, h, t), Vector3(0, 0, -1))  # back
+		_plan_wall(holder, Vector3(cx, h * 0.5, z1), Vector3(lx, h, t), Vector3(0, 0, 1))   # front
+		_plan_wall(holder, Vector3(x0, h * 0.5, cz), Vector3(t, h, lz), Vector3(-1, 0, 0))  # left
+		_plan_wall(holder, Vector3(x1, h * 0.5, cz), Vector3(t, h, lz), Vector3(1, 0, 0))   # right
+	return holder
 
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	for y in gh:
-		for x in gw:
-			if state[y * gw + x] != FloorPlan.WALL:
-				continue
-			var x0 := (x - hw) * mpp
-			var x1 := (x + 1 - hw) * mpp
-			var z0 := (y - hh) * mpp
-			var z1 := (y + 1 - hh) * mpp
-			_quad3(st, Vector3(x0, height, z0), Vector3(x0, height, z1), Vector3(x1, height, z1), Vector3(x1, height, z0), Vector3.UP)
-			if not _is_wall(state, gw, gh, x, y - 1):
-				_quad3(st, Vector3(x0, 0, z0), Vector3(x1, 0, z0), Vector3(x1, height, z0), Vector3(x0, height, z0), Vector3(0, 0, -1))
-			if not _is_wall(state, gw, gh, x, y + 1):
-				_quad3(st, Vector3(x1, 0, z1), Vector3(x0, 0, z1), Vector3(x0, height, z1), Vector3(x1, height, z1), Vector3(0, 0, 1))
-			if not _is_wall(state, gw, gh, x - 1, y):
-				_quad3(st, Vector3(x0, 0, z1), Vector3(x0, 0, z0), Vector3(x0, height, z0), Vector3(x0, height, z1), Vector3(-1, 0, 0))
-			if not _is_wall(state, gw, gh, x + 1, y):
-				_quad3(st, Vector3(x1, 0, z0), Vector3(x1, 0, z1), Vector3(x1, height, z1), Vector3(x1, height, z0), Vector3(1, 0, 0))
 
+func _plan_wall(holder: Node, pos: Vector3, size: Vector3, outward: Vector3) -> void:
 	var mi := MeshInstance3D.new()
-	mi.mesh = st.commit()
-	var m := StandardMaterial3D.new()
-	m.albedo_color = Color(0.62, 0.82, 1.0, 0.38)   # see-through so the taller walls don't hide the rooms
-	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	m.cull_mode = BaseMaterial3D.CULL_DISABLED
-	mi.material_override = m
-	return mi
+	var box := BoxMesh.new()
+	box.size = size
+	mi.mesh = box
+	mi.position = pos
+	mi.material_override = _plan_wall_mat
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	mi.set_meta("wall_normal", outward)   # for the orbit cutaway
+	holder.add_child(mi)
 
 
 func _is_wall(state: PackedInt32Array, gw: int, gh: int, x: int, y: int) -> bool:
@@ -1381,8 +2026,7 @@ func _start_camera(retries: int = 10) -> void:
 	_cam_tex.which_feed = CameraServer.FEED_RGBA_IMAGE
 	_backdrop_mat.albedo_texture = _cam_tex
 
-	_set_status("%s  |  square room %.0f x %.0f m\nLeft-drag orbit · Wheel zoom · Click item to select · Space backdrop · R reset · Esc quit" % [
-		_feed.get_name(), ROOM_SIZE, ROOM_SIZE])
+	_set_status("%s  ·  camera live" % _feed.get_name())
 
 
 func _pick_format(feed: CameraFeed) -> int:
@@ -1405,6 +2049,13 @@ func _pick_format(feed: CameraFeed) -> int:
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
+		# Esc leaves walk mode first; F/Tab flips between views.
+		if event.keycode == KEY_F or event.keycode == KEY_TAB:
+			_set_mode(ViewMode.ORBIT if _mode == ViewMode.WALK else ViewMode.WALK)
+			return
+		if event.keycode == KEY_ESCAPE and _mode == ViewMode.WALK:
+			_set_mode(ViewMode.ORBIT)
+			return
 		if _selected != null and _handle_selected_key(event):
 			return
 		match event.keycode:
@@ -1416,11 +2067,24 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_SPACE:
 				_toggle_feed()
 			KEY_R:
-				_yaw = 0.0
-				_pitch = 0.18
-				_distance = 5.2
-				_update_camera_transform()
-	elif event is InputEventMouseButton:
+				if _mode == ViewMode.ORBIT:
+					_yaw = 0.0
+					_pitch = 0.18
+					_distance = 5.2
+					_update_camera_transform()
+		return
+
+	# Walk mode: the mouse only turns the head; no orbit/select handling.
+	if _mode == ViewMode.WALK:
+		if event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
+			_fp_yaw -= event.relative.x * FP_MOUSE_SENS
+			_fp_pitch = clampf(_fp_pitch - event.relative.y * FP_MOUSE_SENS, -1.35, 1.35)
+			_update_fp_camera()
+		elif event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+			Input.mouse_mode = Input.MOUSE_MODE_CAPTURED   # re-grab if the OS released it
+		return
+
+	if event is InputEventMouseButton:
 		match event.button_index:
 			MOUSE_BUTTON_LEFT:
 				if event.pressed:
@@ -1437,10 +2101,10 @@ func _unhandled_input(event: InputEvent) -> void:
 					if _press_moved < 6.0:   # a click, not a drag → select
 						_select_at(event.position)
 			MOUSE_BUTTON_WHEEL_UP:
-				_distance = clampf(_distance - 0.4, 2.5, 14.0)
+				_distance = clampf(_distance - 0.4, 2.0, 22.0)
 				_update_camera_transform()
 			MOUSE_BUTTON_WHEEL_DOWN:
-				_distance = clampf(_distance + 0.4, 2.5, 14.0)
+				_distance = clampf(_distance + 0.4, 2.0, 22.0)
 				_update_camera_transform()
 	elif event is InputEventMouseMotion:
 		if _gimbal_drag_axis != -1:
@@ -1693,8 +2357,8 @@ func _reseat_selected() -> void:
 	if _selected == null:
 		return
 	var wa := _world_aabb(_selected)
-	var halfx := ROOM_SIZE * 0.5
-	var halfz := ROOM_SIZE * 0.5
+	var halfx := _room_size * 0.5
+	var halfz := _room_size * 0.5
 	if not _plan.is_empty():
 		halfx = float(_plan["world_w"]) * 0.5
 		halfz = float(_plan["world_h"]) * 0.5
@@ -1770,6 +2434,78 @@ func _update_camera_transform() -> void:
 		_distance * cos(_pitch) * cos(_yaw))
 	_camera.position = _target + offset
 	_camera.look_at(_target, Vector3.UP)
+	_update_wall_cutaway()
+
+
+# --- View mode (orbit / first-person walk) --------------------------------
+
+func _process(delta: float) -> void:
+	if _mode != ViewMode.WALK or _camera == null:
+		return
+	var input := Vector3.ZERO
+	if Input.is_key_pressed(KEY_W): input.z -= 1.0
+	if Input.is_key_pressed(KEY_S): input.z += 1.0
+	if Input.is_key_pressed(KEY_A): input.x -= 1.0
+	if Input.is_key_pressed(KEY_D): input.x += 1.0
+	if input == Vector3.ZERO:
+		return
+	var basis := Basis.from_euler(Vector3(0, _fp_yaw, 0))
+	var fwd := -basis.z     # horizontal forward
+	var right := basis.x
+	var move := (fwd * -input.z + right * input.x)
+	if move.length() > 0.001:
+		move = move.normalized() * FP_SPEED * delta
+		_fp_pos += move
+	_clamp_fp_pos()
+	_update_fp_camera()
+
+
+func _clamp_fp_pos() -> void:
+	var half_x := _room_size * 0.5
+	var half_z := _room_size * 0.5
+	if not _plan.is_empty():
+		half_x = float(_plan["world_w"]) * 0.5
+		half_z = float(_plan["world_h"]) * 0.5
+	var pad := 0.28
+	_fp_pos.x = clampf(_fp_pos.x, -half_x + pad, half_x - pad)
+	_fp_pos.z = clampf(_fp_pos.z, -half_z + pad, half_z - pad)
+	_fp_pos.y = FP_EYE_HEIGHT
+
+
+func _update_fp_camera() -> void:
+	if _camera == null:
+		return
+	_camera.transform = Transform3D(Basis.from_euler(Vector3(_fp_pitch, _fp_yaw, 0.0)), _fp_pos)
+
+
+func _set_mode(mode: int) -> void:
+	_mode = mode
+	if _orbit_btn != null:
+		_orbit_btn.set_pressed_no_signal(mode == ViewMode.ORBIT)
+	if _walk_btn != null:
+		_walk_btn.set_pressed_no_signal(mode == ViewMode.WALK)
+	if mode == ViewMode.WALK:
+		_deselect()
+		if _input != null:
+			_input.release_focus()
+		# Drop the walker into the middle of the space, facing in.
+		_fp_pos = Vector3(0.0, FP_EYE_HEIGHT, (_room_size * 0.5 - 0.6))
+		if not _plan.is_empty():
+			_fp_pos = Vector3(0.0, FP_EYE_HEIGHT, float(_plan["world_h"]) * 0.5 - 0.6)
+		_fp_yaw = 0.0           # look across the room toward the far (-Z) wall
+		_fp_pitch = 0.0
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+		if _backdrop != null:
+			_backdrop.visible = false     # you're inside a solid room now
+		_update_wall_cutaway()
+		_update_fp_camera()
+		_set_feedback("Walk mode — move with W A S D, look with the mouse.  ·  Esc to step back out to the overview.", "think")
+	else:
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+		if _backdrop != null:
+			_backdrop.visible = _active
+		_update_camera_transform()
+		_set_feedback("Overview.  ·  Click a piece to fine-tune it, or switch to Walk to step inside.", "info")
 
 
 func _toggle_feed() -> void:
@@ -1777,7 +2513,8 @@ func _toggle_feed() -> void:
 		return
 	_active = not _active
 	_feed.set_active(_active)
-	_backdrop.visible = _active
+	# The backdrop stays hidden while walking (you're inside a solid room).
+	_backdrop.visible = _active and _mode == ViewMode.ORBIT
 
 
 func _exit_tree() -> void:
